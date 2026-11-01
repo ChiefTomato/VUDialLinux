@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+vudial-hw = { path = "crates/vudial-hw" }
+vudial-core = { path = "crates/vudial-core" }
+
+crossterm = "0.29.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+notify = "8.2.1"
+nvml-wrapper = "0.13.0"
+ratatui = "0.30.2"
+serde = { version = "1", features = ["derive"] }
+serialport = "4.10.1"
+signal-hook = "0.4.6"
+sysinfo = "0.40.1"
+toml = "1.1.8"

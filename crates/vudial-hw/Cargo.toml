@@ -1,0 +1,8 @@
+[package]
+name = "vudial-hw"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+image.workspace = true
+serialport.workspace = true

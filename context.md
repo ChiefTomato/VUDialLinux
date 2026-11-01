@@ -1,0 +1,116 @@
+## Introduction
+
+This project is about creating an application that can run under linux in the background and control the VUDail hardware as shown on https://vudials.com/.
+
+A reference git project for a server that controls the dails can be found as open source here https://github.com/SasaKaranovic/VU-Server.
+The problem with that codebase it is that it expose a http server with an API to control the dials. Then the applications that want to manipulate the dials have to connect to the HTTP server locally. This espose a security surface that I don't want to deal with. I want a self contained native application that directly writes to the dials. This application not only writes the "value" to the dials at whatever frequence makes sense, but through a terminal userinterface, it is also possible to configure the dials and the application. Each dial should be be able to be configured individually. The data source, the update frequence and the the visual on the dail.
+
+### Goals
+- No network listener of any kind. No HTTP, no TCP, no IPC socket.
+- The daemon owns the serial port exclusively and writes directly to the hub.
+- Every dial is configured individually: data source, update interval, needle range, e-ink face, backlight.
+- The TUI configures everything and shows live daemon status read-only.
+
+### Non-goals (v1)
+- Firmware update / bootloader commands (0xF4–0xFD).
+- Remote control or an API for third-party applications.
+- Non-Linux platforms.
+- Shell-command data sources. Excluded to avoid arbitrary command execution from config.
+
+## Hardware and protocol reference
+
+Derived from the VU-Server source. The reference repo has no license detected by GitHub (API returned 404), so the protocol is reimplemented, not code copied.
+
+- Hub: FTDI USB serial, VID 0x0403 (1027) / PID 0x6015 (24597). 115200 baud, 8N1.
+  Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py, https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/serial_driver.py
+- Dials daisy-chain from the hub's VCB port; the hub's USB port connects to the PC. Source: https://vudials.com/
+- Request framing: ASCII `>` + cmd (2 hex) + data type (2 hex) + data length (4 hex) + hex-encoded data + `\r\n`.
+- Response: line starting with `<`, same field layout. A status reply uses data type 0x05, and 0x0000 means OK. Stale input is drained before each transaction.
+- Command codes, data types and status codes: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dials/Comms_Hub_Server.py
+  - Discovery: RESCAN_BUS 0x0C, GET_DEVICES_MAP 0x07 (one char per slot, `1` = online), GET_DEVICE_UID 0x0B.
+  - Value: SET_DIAL_PERC_SINGLE 0x03 `[index, percent]`, SET_DIAL_PERC_MULTIPLE 0x04, SET_DIAL_RAW_SINGLE 0x01.
+  - Backlight: SET_RGB_BACKLIGHT 0x13 `[index, r, g, b, w]`.
+  - Calibration: 0x05 (max), 0x06 (half). Easing: 0x14–0x17, read with 0x18.
+  - E-ink: DISPLAY_CLEAR 0x0D, GOTO_XY 0x0E, IMG_DATA 0x0F, SHOW_IMG 0x10.
+  - Info: 0x19 build, 0x20 FW, 0x21 HW, 0x22 protocol version.
+- E-ink image: 144x200 px (https://docs.vudials.com/api/dial_UID_image_set/). 1-bit (threshold >127), 8 vertical pixels per byte, MSB first. Sent in 1000-byte chunks with a 0.2 s inter-chunk delay.
+
+## Technology choices
+
+| Area | Choice | Notes |
+|---|---|---|
+| Language | Rust | Native binaries, no runtime dependency. |
+| Structure | Cargo workspace, 4 crates | See Code structure. |
+| Daemon ↔ TUI | Config file + reload | TUI writes TOML config; daemon watches the file and also reloads on SIGHUP. No sockets. |
+| Daemon status | Status file | Daemon writes read-only status (dials, UIDs, values, errors) to `$XDG_RUNTIME_DIR/vudial/status`; TUI reads it. |
+| Config format | TOML | `$XDG_CONFIG_HOME/vudial/config.toml`. Written atomically (temp file + rename). |
+| Dial identity | Hardware UID | Config keyed by UID; bus index resolved at runtime. |
+| Data sources | System metrics, GPU metrics, file/FIFO | CPU, RAM, disk, network, hwmon temperatures; NVIDIA/AMD GPU; numeric value from a file or FIFO. |
+| Visuals | E-ink image, generated face, RGBW backlight, threshold colors | Generated face: label, unit, scale rendered to 144x200 1-bit. |
+| Update rate | Per-dial interval, clamped | Minimum clamp (value TBD after hardware tests); skip write when value unchanged. |
+| HW features v1 | Calibration, easing, hot-plug | Reconnect and rescan on hub disconnect. |
+| Shutdown | Zero needle, backlight off | On SIGTERM/SIGINT and clean exit. |
+| Service | systemd user service | Serial access via udev rule (uaccess) or `uucp` group (Arch). |
+| Distribution | `cargo install` | |
+| Testing | Transport trait + mock hub | Unit tests for framing and commands; manual tests on real hardware (more than 4 dials available). |
+| License | Undecided | |
+
+### Toolchain and crates
+
+Toolchain: rustc 1.99.1 stable, edition 2024, workspace resolver 3. Versions are pinned in the root `[workspace.dependencies]`.
+
+| Purpose | Crate | Version | License | Used by |
+|---|---|---|---|---|
+| TUI | ratatui | 0.30.2 | MIT | vudial-tui |
+| Terminal backend | crossterm | 0.29.0 | MIT | vudial-tui |
+| Serial | serialport | 4.10.1 | MPL-2.0 | vudial-hw |
+| System metrics and temperatures | sysinfo | 0.40.1 | MIT | vudial-core |
+| NVIDIA GPU | nvml-wrapper | 0.13.0 | MIT OR Apache-2.0 | vudial-core |
+| Config watch | notify | 8.2.1 | CC0-1.0 | vudiald |
+| Config format | toml + serde | 1.1.8 / 1 | MIT OR Apache-2.0 | vudial-core |
+| Image decoding | image (png, jpeg only) | 0.25.10 | MIT OR Apache-2.0 | vudial-hw, vudial-core |
+| Signals | signal-hook | 0.4.6 | MIT OR Apache-2.0 | vudiald |
+
+Notes:
+- serialport (MPL-2.0, file-level copyleft) must be taken into account when the license is decided. The alternative is raw termios.
+- Whether sysinfo covers all hwmon sensors is unverified. The fallback is `/sys/class/hwmon`.
+- AMD GPU support has no crate selected. The plan is to read amdgpu sysfs, verified in step 7.
+
+## Code structure
+The Code should be structed in a way where the actual hardware calls are maintained in its own class or module. The background application should be a seperate second part and the user interface a third.
+
+```
+Cargo.toml            (workspace)
+crates/
+  vudial-hw/          protocol framing, command set, Transport trait, serial transport, mock transport, image packing
+  vudial-core/        config schema (TOML), status file schema, data sources, face renderer
+  vudiald/            daemon binary: hub ownership, discovery, per-dial schedulers, config watch, status writer, hot-plug
+  vudial-tui/         TUI binary: dial list from status, per-dial config editor, writes config
+dist/
+  vudiald.service     systemd user unit
+  70-vudial.rules     udev rule
+```
+
+Dependency direction: `vudiald` → `vudial-core` + `vudial-hw`; `vudial-tui` → `vudial-core` only (the TUI never opens the serial port).
+
+## Open questions
+- Minimum update interval clamp: determine from hardware tests (the reference uses a 0.5 s read timeout per set command).
+- Hub address-slot limit for chains with more than 4 dials: verify against hardware.
+- License.
+
+## Project execution steps
+
+All project execution steps are logged here. Once done, they are removed from the list.
+
+2. **vudial-hw: protocol layer**: frame encoder/decoder, command/data-type/status enums, `Transport` trait, mock transport, unit tests.
+3. **vudial-hw: serial transport + discovery**: open by VID/PID, rescan, device map, UID, version info. Manual test against the hub.
+4. **vudial-hw: dial operations**: percent/raw set, backlight, calibration, easing, power. Manual test across the full chain.
+5. **vudial-hw: e-ink**: image to 1-bit packing, chunked upload, clear/show. Test with a static image.
+6. **vudial-core: config + status schemas**: TOML model keyed by UID, validation, atomic write, status file format.
+7. **vudial-core: data sources**: system metrics, hwmon temperatures, GPU (NVIDIA/AMD), file/FIFO; value normalization to the 0–100 % range per dial.
+8. **vudial-core: face renderer**: generate a 144x200 face (label, unit, ticks); support user images.
+9. **vudiald: daemon**: per-dial scheduler, change-only writes, threshold backlight, config watch + SIGHUP reload, status writer, shutdown to zero/off.
+10. **vudiald: hot-plug**: hub disconnect detection, reconnect loop, bus rescan, UID re-mapping.
+11. **vudial-tui**: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config.
+12. **Packaging**: systemd user unit, udev rule, README install steps for `cargo install`.
+13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions.
