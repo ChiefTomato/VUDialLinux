@@ -24,10 +24,11 @@ Derived from the VU-Server source. The reference repo has no license detected by
 - Hub: FTDI USB serial, VID 0x0403 (1027) / PID 0x6015 (24597). 115200 baud, 8N1.
   Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py, https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/serial_driver.py
 - Dials daisy-chain from the hub's VCB port; the hub's USB port connects to the PC. Source: https://vudials.com/
-- Request framing: ASCII `>` + cmd (2 hex) + data type (2 hex) + data length (4 hex) + hex-encoded data + `\r\n`.
-- Response: line starting with `<`, same field layout. A status reply uses data type 0x05, and 0x0000 means OK. Stale input is drained before each transaction.
+- Request framing: ASCII `>` + cmd (2 hex) + data type (2 hex) + data length (4 hex) + hex-encoded data + `\r\n`. Hex is uppercase. The length is the number of data bytes, not hex characters. Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py
+- Response: line starting with `<`, same field layout. Lines not starting with `<` are skipped. A status reply uses data type 0x05 with a 2-byte big-endian code, and 0x0000 means OK. Stale input is drained before each transaction. The reference does not check the response length field. `vudial-hw` rejects a mismatch, which needs confirming on hardware (step 3). Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/serial_driver.py
+- Limits: max TX data 1000 bytes, max RX data 5000 bytes. Data type 0x04 is assigned to both KEY_VALUE_PAIR and MULTIPLE_KEY_VALUE.
 - Command codes, data types and status codes: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dials/Comms_Hub_Server.py
-  - Discovery: RESCAN_BUS 0x0C, GET_DEVICES_MAP 0x07 (one char per slot, `1` = online), GET_DEVICE_UID 0x0B.
+  - Discovery: RESCAN_BUS 0x0C, GET_DEVICES_MAP 0x07 (one byte per slot, 0x01 = online, slot index = byte position), GET_DEVICE_UID 0x0B (the reference uses the raw hex payload as the UID string).
   - Value: SET_DIAL_PERC_SINGLE 0x03 `[index, percent]`, SET_DIAL_PERC_MULTIPLE 0x04, SET_DIAL_RAW_SINGLE 0x01.
   - Backlight: SET_RGB_BACKLIGHT 0x13 `[index, r, g, b, w]`.
   - Calibration: 0x05 (max), 0x06 (half). Easing: 0x14–0x17, read with 0x18.
@@ -102,7 +103,6 @@ Dependency direction: `vudiald` → `vudial-core` + `vudial-hw`; `vudial-tui` �
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-2. **vudial-hw: protocol layer**: frame encoder/decoder, command/data-type/status enums, `Transport` trait, mock transport, unit tests.
 3. **vudial-hw: serial transport + discovery**: open by VID/PID, rescan, device map, UID, version info. Manual test against the hub.
 4. **vudial-hw: dial operations**: percent/raw set, backlight, calibration, easing, power. Manual test across the full chain.
 5. **vudial-hw: e-ink**: image to 1-bit packing, chunked upload, clear/show. Test with a static image.
