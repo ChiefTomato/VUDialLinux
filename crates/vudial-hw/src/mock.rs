@@ -41,9 +41,10 @@ impl MockTransport {
         self
     }
 
-    /// Append a status reply to the reply for the next unanswered request.
+    /// Append a status reply (4-byte code, as the hub sends) to the reply for
+    /// the next unanswered request.
     pub fn reply_status(&mut self, status: Status) -> &mut Self {
-        let code = u16::from(status).to_be_bytes().to_vec();
+        let code = u32::from(u16::from(status)).to_be_bytes().to_vec();
         let mut line = Frame { cmd: 0, data_type: 0x05, data: code }.encode().unwrap();
         line[0] = crate::protocol::RESPONSE_START;
         self.reply_line(&line);

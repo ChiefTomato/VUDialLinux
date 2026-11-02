@@ -1,0 +1,3 @@
+# VU dial hub (FTDI FT230X USB UART): grant the active local session access.
+# 0403:6015 is a generic FTDI ID, so this also matches other FT-X devices.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6015", TAG+="uaccess"

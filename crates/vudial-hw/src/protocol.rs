@@ -240,13 +240,19 @@ impl Frame {
     }
 
     /// Status carried by a `StatusCode` frame, or `None` for other data types.
+    ///
+    /// The payload is a big-endian integer of 1–4 bytes; the hub sends 4.
     pub fn status(&self) -> Option<Result<Status>> {
         if self.data_type != DataType::StatusCode as u8 {
             return None;
         }
-        Some(match self.data.as_slice() {
-            [hi, lo] => Ok(Status::from(u16::from_be_bytes([*hi, *lo]))),
-            _ => Err(Error::Malformed("status payload is not 2 bytes")),
+        if self.data.is_empty() || self.data.len() > 4 {
+            return Some(Err(Error::Malformed("status payload is not 1-4 bytes")));
+        }
+        let code = self.data.iter().fold(0u32, |acc, &b| acc << 8 | b as u32);
+        Some(match u16::try_from(code) {
+            Ok(code) => Ok(Status::from(code)),
+            Err(_) => Err(Error::Malformed("status code out of range")),
         })
     }
 
@@ -436,8 +442,24 @@ mod tests {
     }
 
     #[test]
+    fn status_four_byte_payload_from_hardware() {
+        let f = Frame::decode(b"<0C05000400000000\r\n").unwrap();
+        assert_eq!(f.status().unwrap().unwrap(), Status::Ok);
+        let f = Frame::decode(b"<0C05000400000012").unwrap();
+        assert_eq!(f.status().unwrap().unwrap(), Status::DeviceOffline);
+    }
+
+    #[test]
     fn status_rejects_wrong_payload_size() {
-        let f = Frame::decode(b"<03050001AA").unwrap();
+        let f = Frame::decode(b"<03050000").unwrap();
+        assert!(matches!(f.status(), Some(Err(Error::Malformed(_)))));
+        let f = Frame::decode(b"<030500050000000000").unwrap();
+        assert!(matches!(f.status(), Some(Err(Error::Malformed(_)))));
+    }
+
+    #[test]
+    fn status_rejects_code_above_u16() {
+        let f = Frame::decode(b"<0305000400010000").unwrap();
         assert!(matches!(f.status(), Some(Err(Error::Malformed(_)))));
     }
 

@@ -25,15 +25,16 @@ Derived from the VU-Server source. The reference repo has no license detected by
   Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py, https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/serial_driver.py
 - Dials daisy-chain from the hub's VCB port; the hub's USB port connects to the PC. Source: https://vudials.com/
 - Request framing: ASCII `>` + cmd (2 hex) + data type (2 hex) + data length (4 hex) + hex-encoded data + `\r\n`. Hex is uppercase. The length is the number of data bytes, not hex characters. Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py
-- Response: line starting with `<`, same field layout. Lines not starting with `<` are skipped. A status reply uses data type 0x05 with a 2-byte big-endian code, and 0x0000 means OK. Stale input is drained before each transaction. The reference does not check the response length field. `vudial-hw` rejects a mismatch, which needs confirming on hardware (step 3). Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/serial_driver.py
+- Response: line starting with `<`, same field layout. Lines not starting with `<` are skipped. Responses echo the request command code (observed on hardware). A status reply uses data type 0x05. The hub sends a 4-byte big-endian code (e.g. `<0C050004 00000000`, observed). The reference parses the whole payload as one integer. 0 means OK. Stale input is drained before each transaction. The reference does not check the response length field. `vudial-hw` rejects a mismatch. No mismatch has been seen on hardware so far. Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/serial_driver.py
 - Limits: max TX data 1000 bytes, max RX data 5000 bytes. Data type 0x04 is assigned to both KEY_VALUE_PAIR and MULTIPLE_KEY_VALUE.
 - Command codes, data types and status codes: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dials/Comms_Hub_Server.py
-  - Discovery: RESCAN_BUS 0x0C, GET_DEVICES_MAP 0x07 (one byte per slot, 0x01 = online, slot index = byte position), GET_DEVICE_UID 0x0B (the reference uses the raw hex payload as the UID string).
+  - Discovery: RESCAN_BUS 0x0C, GET_DEVICES_MAP 0x07 (one byte per slot, 0x01 = online, slot index = byte position; the hub returns 100 slots, observed), GET_DEVICE_UID 0x0B (the reference uses the raw hex payload as the UID string).
   - Value: SET_DIAL_PERC_SINGLE 0x03 `[index, percent]`, SET_DIAL_PERC_MULTIPLE 0x04, SET_DIAL_RAW_SINGLE 0x01.
   - Backlight: SET_RGB_BACKLIGHT 0x13 `[index, r, g, b, w]`.
   - Calibration: 0x05 (max), 0x06 (half). Easing: 0x14–0x17, read with 0x18.
   - E-ink: DISPLAY_CLEAR 0x0D, GOTO_XY 0x0E, IMG_DATA 0x0F, SHOW_IMG 0x10.
-  - Info: 0x19 build, 0x20 FW, 0x21 HW, 0x22 protocol version.
+  - Info: 0x19 build, 0x20 FW, 0x21 HW, 0x22 protocol version. Each takes a dial index (data type 0x02, 1 byte) and returns an ASCII string for that dial. Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py
+- Serial port: `serialport` 4.10.1 opens TTY ports exclusively by default (TIOCEXCL + flock). A read timeout returns `io::ErrorKind::TimedOut` and a hang-up returns `BrokenPipe`. Verified in the crate source (`src/lib.rs`, `src/posix/tty.rs`, `src/posix/poll.rs`).
 - E-ink image: 144x200 px (https://docs.vudials.com/api/dial_UID_image_set/). 1-bit (threshold >127), 8 vertical pixels per byte, MSB first. Sent in 1000-byte chunks with a 0.2 s inter-chunk delay.
 
 ## Technology choices
@@ -51,7 +52,7 @@ Derived from the VU-Server source. The reference repo has no license detected by
 | Update rate | Per-dial interval, clamped | Minimum clamp (value TBD after hardware tests); skip write when value unchanged. |
 | HW features v1 | Calibration, easing, hot-plug | Reconnect and rescan on hub disconnect. |
 | Shutdown | Zero needle, backlight off | On SIGTERM/SIGINT and clean exit. |
-| Service | systemd user service | Serial access via udev rule (uaccess) or `uucp` group (Arch). |
+| Service | systemd user service | Serial access via udev rule `dist/70-vudial.rules` (uaccess, installed to `/etc/udev/rules.d/`). Matches all FTDI 0403:6015 devices. |
 | Distribution | `cargo install` | |
 | Testing | Transport trait + mock hub | Unit tests for framing and commands; manual tests on real hardware (more than 4 dials available). |
 | License | Undecided | |
@@ -94,16 +95,19 @@ dist/
 
 Dependency direction: `vudiald` → `vudial-core` + `vudial-hw`; `vudial-tui` → `vudial-core` only (the TUI never opens the serial port).
 
+## Hardware test log
+
+- 2026-11-02, step 3 probe (`cargo run -p vudial-hw --example probe`): hub at `/dev/serial/by-id/usb-FTDI_FT230X_Basic_UART_DQ0148OI-if00-port0`. 1 dial online (slot 0). UID `240063000750524834313020`, FW `20231218`, HW `KaranovicResearch/Hub_and_Dial_G050`, protocol `v1`, build `0ac0d90c14275b982861b624f5803f88b105f4f2`.
+
 ## Open questions
 - Minimum update interval clamp: determine from hardware tests (the reference uses a 0.5 s read timeout per set command).
-- Hub address-slot limit for chains with more than 4 dials: verify against hardware.
+- Hub address-slot limit for chains with more than 4 dials: verify against hardware. The device map reports 100 slots; the real chain limit is unverified.
 - License.
 
 ## Project execution steps
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-3. **vudial-hw: serial transport + discovery**: open by VID/PID, rescan, device map, UID, version info. Manual test against the hub.
 4. **vudial-hw: dial operations**: percent/raw set, backlight, calibration, easing, power. Manual test across the full chain.
 5. **vudial-hw: e-ink**: image to 1-bit packing, chunked upload, clear/show. Test with a static image.
 6. **vudial-core: config + status schemas**: TOML model keyed by UID, validation, atomic write, status file format.
