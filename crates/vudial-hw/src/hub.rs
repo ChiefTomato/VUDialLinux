@@ -2,12 +2,20 @@
 
 use std::time::Duration;
 
+use crate::eink::{BYTES_PER_COLUMN, PACKED_LEN};
 use crate::error::{Error, Result};
-use crate::protocol::{Command, DataType, Frame};
+use crate::protocol::{Command, DataType, Frame, MAX_TX_DATA_LEN};
 use crate::transport::{Transport, transact};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_PERCENT: u8 = 100;
+/// Pause after each image chunk, as in the reference.
+pub const DEFAULT_CHUNK_DELAY: Duration = Duration::from_millis(200);
+/// Image bytes per IMG_DATA request. The reference sends 1000 plus the dial
+/// index, which exceeds the 1000-byte request limit; this is the largest
+/// whole number of columns that fits beside the index byte (55 columns).
+pub const IMG_CHUNK_LEN: usize = (MAX_TX_DATA_LEN - 1) / BYTES_PER_COLUMN * BYTES_PER_COLUMN;
+const _: () = assert!(IMG_CHUNK_LEN == 990);
 
 /// Backlight channel levels, 0–255 each.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,6 +69,7 @@ pub struct DialInfo {
 pub struct Hub<T: Transport> {
     transport: T,
     timeout: Duration,
+    chunk_delay: Duration,
 }
 
 impl<T: Transport> Hub<T> {
@@ -68,11 +77,17 @@ impl<T: Transport> Hub<T> {
         Hub {
             transport,
             timeout: DEFAULT_TIMEOUT,
+            chunk_delay: DEFAULT_CHUNK_DELAY,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_chunk_delay(mut self, delay: Duration) -> Self {
+        self.chunk_delay = delay;
         self
     }
 
@@ -248,6 +263,52 @@ impl<T: Transport> Hub<T> {
     pub fn set_dial_power(&mut self, on: bool) -> Result<()> {
         self.request(Command::DialPower, DataType::SingleValue, vec![on as u8])?;
         Ok(())
+    }
+
+    /// Clear the e-ink buffer to white or black.
+    pub fn display_clear(&mut self, index: u8, white: bool) -> Result<()> {
+        let color = if white { 0 } else { 1 };
+        self.request(Command::DisplayClear, DataType::SingleValue, vec![index, color])?;
+        Ok(())
+    }
+
+    /// Set the write position for following image data.
+    pub fn display_goto_xy(&mut self, index: u8, x: u16, y: u16) -> Result<()> {
+        let mut data = vec![index];
+        data.extend_from_slice(&x.to_be_bytes());
+        data.extend_from_slice(&y.to_be_bytes());
+        self.request(Command::DisplayGotoXy, DataType::SingleValue, data)?;
+        Ok(())
+    }
+
+    /// Send packed image bytes; the payload is `[index] + chunk`.
+    pub fn display_img_data(&mut self, index: u8, chunk: &[u8]) -> Result<()> {
+        let mut data = Vec::with_capacity(1 + chunk.len());
+        data.push(index);
+        data.extend_from_slice(chunk);
+        self.request(Command::DisplayImgData, DataType::SingleValue, data)?;
+        Ok(())
+    }
+
+    /// Refresh the panel from the buffer.
+    pub fn display_show(&mut self, index: u8) -> Result<()> {
+        self.request(Command::DisplayShowImg, DataType::SingleValue, vec![index])?;
+        Ok(())
+    }
+
+    /// Upload a packed image (see [`crate::eink::pack`]) and show it:
+    /// clear white, go to (0, 0), send chunks, show.
+    pub fn upload_image(&mut self, index: u8, packed: &[u8]) -> Result<()> {
+        if packed.len() != PACKED_LEN {
+            return Err(Error::InvalidArgument("packed image is not 3600 bytes"));
+        }
+        self.display_clear(index, true)?;
+        self.display_goto_xy(index, 0, 0)?;
+        for chunk in packed.chunks(IMG_CHUNK_LEN) {
+            self.display_img_data(index, chunk)?;
+            std::thread::sleep(self.chunk_delay);
+        }
+        self.display_show(index)
     }
 }
 
@@ -456,6 +517,78 @@ mod tests {
             hub(m).set_percent(5, 50),
             Err(Error::Status(Status::DeviceOffline))
         ));
+    }
+
+    #[test]
+    fn display_command_frames() {
+        let mut h = ok_hub(4);
+        h.display_clear(1, true).unwrap();
+        h.display_clear(1, false).unwrap();
+        h.display_goto_xy(1, 0x0102, 0x00C7).unwrap();
+        h.display_show(1).unwrap();
+        assert_eq!(
+            written(&h),
+            [
+                ">0D0200020100\r\n",
+                ">0D0200020101\r\n",
+                ">0E020005010102 00C7\r\n".replace(' ', "").as_str(),
+                ">1002000101\r\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn display_img_data_prefixes_index() {
+        let mut h = ok_hub(1);
+        h.display_img_data(2, &[0xAA, 0x55]).unwrap();
+        assert_eq!(written(&h), [">0F02000302AA55\r\n"]);
+    }
+
+    #[test]
+    fn upload_image_sequence() {
+        // clear + goto + 4 chunks (990 * 3 + 630) + show
+        let mut h = ok_hub(7).with_chunk_delay(Duration::ZERO);
+        let packed: Vec<u8> = (0..PACKED_LEN).map(|i| i as u8).collect();
+        h.upload_image(0, &packed).unwrap();
+
+        let w = h.transport().written();
+        let cmds: Vec<&[u8]> = w.iter().map(|l| &l[1..3]).collect();
+        assert_eq!(cmds, vec![b"0D" as &[u8], b"0E", b"0F", b"0F", b"0F", b"0F", b"10"]);
+        let lens: Vec<&[u8]> = w[2..6].iter().map(|l| &l[5..9]).collect();
+        // 991 = 0x3DF, 631 = 0x277 (index byte included).
+        assert_eq!(lens, vec![b"03DF" as &[u8], b"03DF", b"03DF", b"0277"]);
+
+        // Reassembled image data matches the input.
+        let mut data = Vec::new();
+        for l in &w[2..6] {
+            let mut resp = l.clone();
+            resp[0] = crate::protocol::RESPONSE_START;
+            let f = Frame::decode(&resp).unwrap();
+            assert_eq!(f.data[0], 0);
+            data.extend_from_slice(&f.data[1..]);
+        }
+        assert_eq!(data, packed);
+    }
+
+    #[test]
+    fn upload_image_rejects_wrong_length() {
+        let mut h = ok_hub(0);
+        assert!(matches!(h.upload_image(0, &[0; 10]), Err(Error::InvalidArgument(_))));
+        assert!(h.transport().written().is_empty());
+    }
+
+    #[test]
+    fn upload_image_stops_on_error() {
+        let mut m = MockTransport::new();
+        m.reply_status(Status::Ok);
+        m.reply_status(Status::Ok);
+        m.reply_status(Status::BadData);
+        let mut h = hub(m).with_chunk_delay(Duration::ZERO);
+        assert!(matches!(
+            h.upload_image(0, &[0; PACKED_LEN]),
+            Err(Error::Status(Status::BadData))
+        ));
+        assert_eq!(h.transport().written().len(), 3);
     }
 
     #[test]

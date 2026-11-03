@@ -19,6 +19,8 @@ pub enum Error {
     Status(Status),
     /// A command argument is outside its valid range.
     InvalidArgument(&'static str),
+    /// An image file could not be decoded.
+    Image(image::ImageError),
 }
 
 impl fmt::Display for Error {
@@ -33,6 +35,7 @@ impl fmt::Display for Error {
             Error::PayloadTooLarge(n) => write!(f, "payload of {n} bytes exceeds hub limit"),
             Error::Status(s) => write!(f, "hub returned status {s:?}"),
             Error::InvalidArgument(why) => write!(f, "invalid argument: {why}"),
+            Error::Image(e) => write!(f, "image error: {e}"),
         }
     }
 }
@@ -41,6 +44,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
+            Error::Image(e) => Some(e),
             _ => None,
         }
     }
@@ -49,6 +53,12 @@ impl std::error::Error for Error {
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e)
+    }
+}
+
+impl From<image::ImageError> for Error {
+    fn from(e: image::ImageError) -> Self {
+        Error::Image(e)
     }
 }
 

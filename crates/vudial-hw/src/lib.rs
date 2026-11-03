@@ -1,5 +1,6 @@
 //! Hardware layer for VU dials: wire protocol, transports, hub commands.
 
+pub mod eink;
 pub mod error;
 pub mod hub;
 pub mod mock;

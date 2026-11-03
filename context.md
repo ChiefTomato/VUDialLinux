@@ -42,7 +42,9 @@ Derived from the VU-Server source. The reference repo has no license detected by
   - E-ink: DISPLAY_CLEAR 0x0D, GOTO_XY 0x0E, IMG_DATA 0x0F, SHOW_IMG 0x10.
   - Info: 0x19 build, 0x20 FW, 0x21 HW, 0x22 protocol version. Each takes a dial index (data type 0x02, 1 byte) and returns an ASCII string for that dial. Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py
 - Serial port: `serialport` 4.10.1 opens TTY ports exclusively by default (TIOCEXCL + flock). A read timeout returns `io::ErrorKind::TimedOut` and a hang-up returns `BrokenPipe`. Verified in the crate source (`src/lib.rs`, `src/posix/tty.rs`, `src/posix/poll.rs`).
-- E-ink image: 144x200 px (https://docs.vudials.com/api/dial_UID_image_set/). 1-bit (threshold >127), 8 vertical pixels per byte, MSB first. Sent in 1000-byte chunks with a 0.2 s inter-chunk delay.
+- E-ink image: the docs state "Size: 144 x 200" without axis order (https://docs.vudials.com/api/dial_UID_image_set/). The panel is landscape: 200 wide x 144 high (inferred from hardware, see test log). Packing (https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py): column-major, x outer, 18 bytes per column, 8 vertical pixels per byte, top pixel = MSB, pixel > 127 = 1; 3600 bytes total. Sent in 1000-byte chunks with a 0.2 s delay after each chunk.
+  - Upload sequence: DISPLAY_CLEAR `[index, 0=white|1=black]`, GOTO_XY `[index, x u16 BE, y u16 BE]` = (0, 0), IMG_DATA `[index] + chunk` repeated, SHOW_IMG `[index]`. All SINGLE_VALUE.
+  - The reference IMG_DATA frame is 1001 data bytes (index + 1000), above the 1000-byte TX limit. `vudial-hw` sends 990-byte chunks (55 columns) instead.
 
 ## Technology choices
 
@@ -55,7 +57,7 @@ Derived from the VU-Server source. The reference repo has no license detected by
 | Config format | TOML | `$XDG_CONFIG_HOME/vudial/config.toml`. Written atomically (temp file + rename). |
 | Dial identity | Hardware UID | Config keyed by UID; bus index resolved at runtime. |
 | Data sources | System metrics, GPU metrics, file/FIFO | CPU, RAM, disk, network, hwmon temperatures; NVIDIA/AMD GPU; numeric value from a file or FIFO. |
-| Visuals | E-ink image, generated face, RGBW backlight, threshold colors | Generated face: label, unit, scale rendered to 144x200 1-bit. |
+| Visuals | E-ink image, generated face, RGBW backlight, threshold colors | Generated face: label, unit, scale rendered to 200x144 1-bit. |
 | Update rate | Per-dial interval, clamped | Minimum clamp (value TBD after hardware tests); skip write when value unchanged. |
 | HW features v1 | Calibration, easing, hot-plug | Reconnect and rescan on hub disconnect. |
 | Shutdown | Zero needle, backlight off | On SIGTERM/SIGINT and clean exit. |
@@ -106,6 +108,7 @@ Dependency direction: `vudiald` â†’ `vudial-core` + `vudial-hw`; `vudial-tui` â†
 
 - 2026-11-02, step 3 probe (`cargo run -p vudial-hw --example probe`): hub at `/dev/serial/by-id/usb-FTDI_FT230X_Basic_UART_DQ0148OI-if00-port0`. 1 dial online (slot 0). UID `240063000750524834313020`, FW `20231218`, HW `KaranovicResearch/Hub_and_Dial_G050`, protocol `v1`, build `0ac0d90c14275b982861b624f5803f88b105f4f2`.
 - 2026-11-03, step 4 (`cargo run -p vudial-hw --example dial_ops`): dial 0 percent 0/50/100/0, backlight R/G/B/W/off, easing read + write-back all returned status OK. Easing defaults read: dial step 2, dial period 50, backlight step 5, backlight period 100; unchanged after write-back. Needle positions, backlight colours and easing visually confirmed by the operator. Not run on hardware: calibration (persistent), DIAL_POWER, SET_DIAL_PERC_MULTIPLE (needs > 1 dial).
+- 2026-11-03, step 5 (`cargo run -p vudial-hw --example eink`): upload with 144x200 packing (25 bytes/column) accepted (status OK, 1.8 s), but the panel showed solid vertical lines on the left and diagonal dashes elsewhere: stride mismatch. Panel is landscape. Switched to 200x144 (18 bytes/column, 990-byte chunks); re-upload accepted (status OK, 1.8 s), visually confirmed by the operator: border, diagonal, top-left and bottom-right blocks correct.
 
 ## Open questions
 - Minimum update interval clamp: determine from hardware tests (the reference uses a 0.5 s read timeout per set command).
@@ -117,10 +120,9 @@ Dependency direction: `vudiald` â†’ `vudial-core` + `vudial-hw`; `vudial-tui` â†
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-5. **vudial-hw: e-ink**: image to 1-bit packing, chunked upload, clear/show. Test with a static image.
 6. **vudial-core: config + status schemas**: TOML model keyed by UID, validation, atomic write, status file format.
 7. **vudial-core: data sources**: system metrics, hwmon temperatures, GPU (NVIDIA/AMD), file/FIFO; value normalization to the 0â€“100 % range per dial.
-8. **vudial-core: face renderer**: generate a 144x200 face (label, unit, ticks); support user images.
+8. **vudial-core: face renderer**: generate a 200x144 face (label, unit, ticks); support user images.
 9. **vudiald: daemon**: per-dial scheduler, change-only writes, threshold backlight, config watch + SIGHUP reload, status writer, shutdown to zero/off.
 10. **vudiald: hot-plug**: hub disconnect detection, reconnect loop, bus rescan, UID re-mapping.
 11. **vudial-tui**: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config.
