@@ -102,12 +102,8 @@ pub enum Source {
     Cpu {},
     Ram {},
     Disk { mount: PathBuf },
-    Net {
-        iface: String,
-        direction: NetDirection,
-        /// Bytes per second shown as 100 %.
-        max: u64,
-    },
+    /// Bytes per second; scaled by `range`.
+    Net { iface: String, direction: NetDirection },
     Temp { sensor: String },
     Gpu {
         vendor: GpuVendor,
@@ -265,7 +261,6 @@ impl DialConfig {
             Source::Net { iface, .. } if iface.is_empty() => {
                 return Err(("source.iface", "must not be empty"));
             }
-            Source::Net { max: 0, .. } => return Err(("source.max", "must be greater than 0")),
             Source::Temp { sensor } if sensor.is_empty() => {
                 return Err(("source.sensor", "must not be empty"));
             }
@@ -319,7 +314,8 @@ easing = { dial_step = 2, dial_period = 50, backlight_step = 5, backlight_period
 calibration = { max = 1000, half = 500 }
 
 [dials."AB01"]
-source = { kind = "net", iface = "eth0", direction = "rx", max = 125000000 }
+source = { kind = "net", iface = "eth0", direction = "rx" }
+range = { min = 0, max = 125000000 }
 
 [dials."AB02"]
 source = { kind = "gpu", vendor = "amd", metric = "temp" }
@@ -363,7 +359,7 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
 
         assert_eq!(
             c.dials["AB01"].source,
-            Source::Net { iface: "eth0".into(), direction: NetDirection::Rx, max: 125_000_000 }
+            Source::Net { iface: "eth0".into(), direction: NetDirection::Rx }
         );
         assert_eq!(
             c.dials["AB02"].source,
@@ -412,7 +408,7 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
         for s in [
             one_dial(""),
             one_dial("source = { kind = \"shell\", cmd = \"ls\" }"),
-            one_dial("source = { kind = \"net\", iface = \"eth0\", direction = \"up\", max = 1 }"),
+            one_dial("source = { kind = \"net\", iface = \"eth0\", direction = \"up\" }"),
             one_dial("source = { kind = \"cpu\" }\nbacklight = { r = 256 }"),
             one_dial("source = { kind = \"cpu\" }\ninterval_ms = -1"),
         ] {
@@ -438,8 +434,7 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
             ("source = { kind = \"cpu\" }\ninterval_ms = 499", "interval_ms"),
             ("source = { kind = \"disk\", mount = \"home\" }", "source.mount"),
             ("source = { kind = \"file\", path = \"value.txt\" }", "source.path"),
-            ("source = { kind = \"net\", iface = \"\", direction = \"tx\", max = 1 }", "source.iface"),
-            ("source = { kind = \"net\", iface = \"eth0\", direction = \"tx\", max = 0 }", "source.max"),
+            ("source = { kind = \"net\", iface = \"\", direction = \"tx\" }", "source.iface"),
             ("source = { kind = \"temp\", sensor = \"\" }", "source.sensor"),
             ("source = { kind = \"cpu\" }\nrange = { min = 50, max = 50 }", "range"),
             ("source = { kind = \"cpu\" }\nrange = { min = 0, max = inf }", "range"),

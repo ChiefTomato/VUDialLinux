@@ -3,6 +3,7 @@
 pub mod config;
 pub mod error;
 pub mod fs;
+pub mod source;
 pub mod status;
 
 pub use config::Config;

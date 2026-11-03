@@ -75,17 +75,17 @@ Toolchain: rustc 1.99.1 stable, edition 2024, workspace resolver 3. Versions are
 | TUI | ratatui | 0.30.2 | MIT | vudial-tui |
 | Terminal backend | crossterm | 0.29.0 | MIT | vudial-tui |
 | Serial | serialport | 4.10.1 | MPL-2.0 | vudial-hw |
-| System metrics and temperatures | sysinfo | 0.40.1 | MIT | vudial-core |
+| System metrics (CPU, RAM, disk) | sysinfo | 0.40.1 | MIT | vudial-core |
 | NVIDIA GPU | nvml-wrapper | 0.13.0 | MIT OR Apache-2.0 | vudial-core |
 | Config watch | notify | 8.2.1 | CC0-1.0 | vudiald |
 | Config format | toml + serde | 1.1.8 / 1 | MIT OR Apache-2.0 | vudial-core |
 | Image decoding | image (png, jpeg only) | 0.25.10 | MIT OR Apache-2.0 | vudial-hw, vudial-core |
 | Signals | signal-hook | 0.4.6 | MIT OR Apache-2.0 | vudiald |
+| FIFO open flags (`O_NONBLOCK`, `mkfifo` in tests) | libc | 0.2.191 | MIT OR Apache-2.0 | vudial-core |
 
 Notes:
 - serialport (MPL-2.0, file-level copyleft) must be taken into account when the license is decided. The alternative is raw termios.
-- Whether sysinfo covers all hwmon sensors is unverified. The fallback is `/sys/class/hwmon`.
-- AMD GPU support has no crate selected. The plan is to read amdgpu sysfs, verified in step 7.
+- Temperatures and AMD GPU metrics are read from sysfs directly (no crate). Network throughput is read from `/sys/class/net` directly.
 
 ## Code structure
 The Code should be structed in a way where the actual hardware calls are maintained in its own class or module. The background application should be a seperate second part and the user interface a third.
@@ -110,17 +110,35 @@ Defined in `crates/vudial-core/src/{config.rs,status.rs}`; atomic write and path
 
 - Config `$XDG_CONFIG_HOME/vudial/config.toml` (fallback `$HOME/.config`). Unknown keys are errors. Validated on load and before save.
   - `[daemon]`: `port` (`"auto"` or absolute path), `min_interval_ms` (default 500, placeholder until step 13).
-  - `[dials."<UID>"]` (UID = uppercase hex): `name`, `interval_ms` (default 1000, >= `min_interval_ms`), `source` (required, tagged by `kind`: `cpu`, `ram`, `disk{mount}`, `net{iface, direction=rx|tx, max bytes/s}`, `temp{sensor}`, `gpu{vendor=nvidia|amd, index, metric=load|memory|temp}`, `file{path}`), `range{min,max}` (default 0–100, min < max), `backlight{r,g,b,w}`, `thresholds[{above, color}]` (strictly ascending), optional `face` (`generated{label,unit}` or `image{path}`), `easing{dial_step,dial_period,backlight_step,backlight_period}`, `calibration{max,half}`.
+  - `[dials."<UID>"]` (UID = uppercase hex): `name`, `interval_ms` (default 1000, >= `min_interval_ms`), `source` (required, tagged by `kind`: `cpu`, `ram`, `disk{mount}`, `net{iface, direction=rx|tx}` (bytes/s, scaled by `range`), `temp{sensor}`, `gpu{vendor=nvidia|amd, index, metric=load|memory|temp}`, `file{path}`), `range{min,max}` (default 0–100, min < max), `backlight{r,g,b,w}`, `thresholds[{above, color}]` (strictly ascending), optional `face` (`generated{label,unit}` or `image{path}`), `easing{dial_step,dial_period,backlight_step,backlight_period}`, `calibration{max,half}`.
   - Paths in `source` and `face` must be absolute; existence is not checked at load.
   - serde ignores extra keys on internally tagged unit variants, so `cpu`/`ram` are empty struct variants (`Source::Cpu {}`).
 - Status `$XDG_RUNTIME_DIR/vudial/status` (no fallback). Unknown keys ignored. `updated` (unix s), `[hub] path, connected`, `[[dials]] index, uid, name, percent, error`.
 - Atomic write: `.<name>.tmp` in the same dir (mode 0600), fsync, rename, fsync dir. Missing dirs created with mode 0700.
+
+## Data sources
+
+Implemented in `crates/vudial-core/src/source/`. `source::open(&Source)` returns a `Sampler`; `sample()` gives the value in the source's unit, or `None` while no value is available. `source::percent(value, &range)` maps linearly to 0–100, clamped and rounded.
+
+| Source | Value | Read from |
+|---|---|---|
+| cpu | % total usage | sysinfo; needs >= `MINIMUM_CPU_UPDATE_INTERVAL` (200 ms on Linux, sysinfo source) between refreshes, else `None` |
+| ram | % used | sysinfo |
+| disk | % used = (total − available) / total | sysinfo `Disks`, matched by mount point; mount list re-read each sample |
+| net | bytes/s | `/sys/class/net/<iface>/statistics/{rx,tx}_bytes` delta; `None` on first sample and after a counter reset |
+| temp | °C | `/sys/class/hwmon/hwmon*/tempN_input` (millidegree Celsius, https://raw.githubusercontent.com/torvalds/linux/master/Documentation/ABI/testing/sysfs-class-hwmon). Sensor id `"<name> <label>"`, label = `tempN_label` or `tempN`; duplicate chip names become `name#2`, ... in hwmon number order. Re-resolved once on read failure. |
+| gpu amd | load % / VRAM % / °C | `/sys/class/drm/cardN/device` with driver `amdgpu`; `gpu_busy_percent` (https://docs.kernel.org/gpu/amdgpu/thermal.html), `mem_info_vram_{used,total}` bytes (https://docs.kernel.org/gpu/amdgpu/driver-misc.html), `hwmon/hwmon*/temp1_input` millidegrees. `index` = Nth amdgpu card. |
+| gpu nvidia | load % / memory % / °C | NVML (`utilization_rates().gpu`, `memory_info()`, `temperature(Gpu)`); `index` = NVML device index |
+| file | number on the first line | regular file read each sample (max 4096 bytes); FIFO opened `O_NONBLOCK`, last complete line wins and is kept; other file types rejected |
+
+Open: hwmon numbering stability across boots is not documented (kernel hwmon docs make no statement); the `name#N` suffix for duplicate chips depends on it.
 
 ## Hardware test log
 
 - 2026-11-02, step 3 probe (`cargo run -p vudial-hw --example probe`): hub at `/dev/serial/by-id/usb-FTDI_FT230X_Basic_UART_DQ0148OI-if00-port0`. 1 dial online (slot 0). UID `240063000750524834313020`, FW `20231218`, HW `KaranovicResearch/Hub_and_Dial_G050`, protocol `v1`, build `0ac0d90c14275b982861b624f5803f88b105f4f2`.
 - 2026-11-03, step 4 (`cargo run -p vudial-hw --example dial_ops`): dial 0 percent 0/50/100/0, backlight R/G/B/W/off, easing read + write-back all returned status OK. Easing defaults read: dial step 2, dial period 50, backlight step 5, backlight period 100; unchanged after write-back. Needle positions, backlight colours and easing visually confirmed by the operator. Not run on hardware: calibration (persistent), DIAL_POWER, SET_DIAL_PERC_MULTIPLE (needs > 1 dial).
 - 2026-11-03, step 5 (`cargo run -p vudial-hw --example eink`): upload with 144x200 packing (25 bytes/column) accepted (status OK, 1.8 s), but the panel showed solid vertical lines on the left and diagonal dashes elsewhere: stride mismatch. Panel is landscape. Switched to 200x144 (18 bytes/column, 990-byte chunks); re-upload accepted (status OK, 1.8 s), visually confirmed by the operator: border, diagonal, top-left and bottom-right blocks correct.
+- 2026-11-03, step 7 (`cargo run -p vudial-core --example sources`): all sources opened and sampled 5x at 1 s: cpu, ram, disk `/`, file, net eno1/wlan0 rx/tx, 18 hwmon temperatures (nvme x2, k10temp, asusec, spd5118 x2, amdgpu, mt7921_phy0), AMD Radeon 610M (card0) load/memory/temp, NVIDIA RTX 4090 (NVML) load/memory/temp. `asusec T_Sensor` reads 0 °C (likely no probe attached; unverified).
 
 ## Open questions
 - Minimum update interval clamp: determine from hardware tests (the reference uses a 0.5 s read timeout per set command).
@@ -132,7 +150,6 @@ Defined in `crates/vudial-core/src/{config.rs,status.rs}`; atomic write and path
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-7. **vudial-core: data sources**: system metrics, hwmon temperatures, GPU (NVIDIA/AMD), file/FIFO; value normalization to the 0–100 % range per dial.
 8. **vudial-core: face renderer**: generate a 200x144 face (label, unit, ticks); support user images.
 9. **vudiald: daemon**: per-dial scheduler, change-only writes, threshold backlight, config watch + SIGHUP reload, status writer, shutdown to zero/off.
 10. **vudiald: hot-plug**: hub disconnect detection, reconnect loop, bus rescan, UID re-mapping.

@@ -11,6 +11,8 @@ pub enum Error {
     Invalid(Invalid),
     /// A required base directory variable is unset or not absolute.
     NoBaseDir(&'static str),
+    /// A data source could not be opened or read.
+    Source(String),
 }
 
 /// One validation failure. `dial` is the UID of the offending dial, if any;
@@ -39,6 +41,7 @@ impl fmt::Display for Error {
             Error::Serialize(e) => write!(f, "serialize error: {e}"),
             Error::Invalid(i) => write!(f, "invalid config: {i}"),
             Error::NoBaseDir(var) => write!(f, "{var} is not set to an absolute path"),
+            Error::Source(why) => write!(f, "source: {why}"),
         }
     }
 }

@@ -12,6 +12,7 @@ vudial-core = { path = "crates/vudial-core" }
 
 crossterm = "0.29.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+libc = "0.2.191"
 notify = "8.2.1"
 nvml-wrapper = "0.13.0"
 ratatui = "0.30.2"
