@@ -17,6 +17,8 @@ pub enum Error {
     PayloadTooLarge(usize),
     /// The hub answered with a non-OK status code.
     Status(Status),
+    /// A command argument is outside its valid range.
+    InvalidArgument(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -30,6 +32,7 @@ impl fmt::Display for Error {
             }
             Error::PayloadTooLarge(n) => write!(f, "payload of {n} bytes exceeds hub limit"),
             Error::Status(s) => write!(f, "hub returned status {s:?}"),
+            Error::InvalidArgument(why) => write!(f, "invalid argument: {why}"),
         }
     }
 }

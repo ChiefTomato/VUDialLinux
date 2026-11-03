@@ -8,7 +8,7 @@ pub mod serial;
 pub mod transport;
 
 pub use error::{Error, Result};
-pub use hub::{DialInfo, Hub};
+pub use hub::{DialInfo, EasingConfig, Hub, Rgbw};
 pub use protocol::{Command, DataType, Frame, Status};
 pub use serial::SerialTransport;
 pub use transport::{Transport, transact};

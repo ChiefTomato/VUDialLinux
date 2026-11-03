@@ -2,11 +2,52 @@
 
 use std::time::Duration;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::protocol::{Command, DataType, Frame};
 use crate::transport::{Transport, transact};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MAX_PERCENT: u8 = 100;
+
+/// Backlight channel levels, 0–255 each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rgbw {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub w: u8,
+}
+
+impl Rgbw {
+    pub const OFF: Rgbw = Rgbw { r: 0, g: 0, b: 0, w: 0 };
+
+    pub const fn new(r: u8, g: u8, b: u8, w: u8) -> Self {
+        Rgbw { r, g, b, w }
+    }
+}
+
+/// Needle and backlight easing parameters of one dial.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EasingConfig {
+    pub dial_step: u32,
+    pub dial_period: u32,
+    pub backlight_step: u32,
+    pub backlight_period: u32,
+}
+
+fn check_percent(percent: u8) -> Result<()> {
+    if percent > MAX_PERCENT {
+        return Err(Error::InvalidArgument("percent above 100"));
+    }
+    Ok(())
+}
+
+/// `[index, value as 4 big-endian bytes]`, used by calibration and easing.
+fn index_u32(index: u8, value: u32) -> Vec<u8> {
+    let mut data = vec![index];
+    data.extend_from_slice(&value.to_be_bytes());
+    data
+}
 
 /// Version strings reported per dial.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +149,106 @@ impl<T: Transport> Hub<T> {
             protocol: self.protocol_info(index)?,
         })
     }
+
+    /// Move the needle of dial `index` to `percent` (0–100).
+    pub fn set_percent(&mut self, index: u8, percent: u8) -> Result<()> {
+        check_percent(percent)?;
+        self.request(Command::SetDialPercSingle, DataType::KeyValue, vec![index, percent])?;
+        Ok(())
+    }
+
+    /// Set several dials in one request, as `(index, percent)` pairs.
+    pub fn set_percent_multiple(&mut self, values: &[(u8, u8)]) -> Result<()> {
+        if values.is_empty() {
+            return Err(Error::InvalidArgument("no dial values"));
+        }
+        let mut data = Vec::with_capacity(values.len() * 2);
+        for &(index, percent) in values {
+            check_percent(percent)?;
+            data.extend_from_slice(&[index, percent]);
+        }
+        self.request(Command::SetDialPercMultiple, DataType::KeyValue, data)?;
+        Ok(())
+    }
+
+    /// Set the raw needle position of dial `index`.
+    pub fn set_raw(&mut self, index: u8, value: u16) -> Result<()> {
+        let [hi, lo] = value.to_be_bytes();
+        self.request(Command::SetDialRawSingle, DataType::KeyValue, vec![index, hi, lo])?;
+        Ok(())
+    }
+
+    pub fn set_backlight(&mut self, index: u8, c: Rgbw) -> Result<()> {
+        self.request(
+            Command::SetRgbBacklight,
+            DataType::MultipleValue,
+            vec![index, c.r, c.g, c.b, c.w],
+        )?;
+        Ok(())
+    }
+
+    /// Store `value` as the raw position for 100 %.
+    pub fn calibrate_max(&mut self, index: u8, value: u32) -> Result<()> {
+        self.request(Command::SetDialCalibrateMax, DataType::KeyValue, index_u32(index, value))?;
+        Ok(())
+    }
+
+    /// Store `value` as the raw position for 50 %.
+    pub fn calibrate_half(&mut self, index: u8, value: u32) -> Result<()> {
+        self.request(Command::SetDialCalibrateHalf, DataType::KeyValue, index_u32(index, value))?;
+        Ok(())
+    }
+
+    fn set_easing(&mut self, cmd: Command, index: u8, value: u32) -> Result<()> {
+        self.request(cmd, DataType::SingleValue, index_u32(index, value))?;
+        Ok(())
+    }
+
+    pub fn set_dial_easing_step(&mut self, index: u8, step: u32) -> Result<()> {
+        self.set_easing(Command::SetDialEasingStep, index, step)
+    }
+
+    pub fn set_dial_easing_period(&mut self, index: u8, period: u32) -> Result<()> {
+        self.set_easing(Command::SetDialEasingPeriod, index, period)
+    }
+
+    pub fn set_backlight_easing_step(&mut self, index: u8, step: u32) -> Result<()> {
+        self.set_easing(Command::SetBacklightEasingStep, index, step)
+    }
+
+    pub fn set_backlight_easing_period(&mut self, index: u8, period: u32) -> Result<()> {
+        self.set_easing(Command::SetBacklightEasingPeriod, index, period)
+    }
+
+    /// Write all four easing parameters.
+    pub fn set_easing_config(&mut self, index: u8, c: EasingConfig) -> Result<()> {
+        self.set_dial_easing_step(index, c.dial_step)?;
+        self.set_dial_easing_period(index, c.dial_period)?;
+        self.set_backlight_easing_step(index, c.backlight_step)?;
+        self.set_backlight_easing_period(index, c.backlight_period)
+    }
+
+    /// Read the easing parameters: four big-endian u32 values in the order
+    /// dial step, dial period, backlight step, backlight period.
+    pub fn easing_config(&mut self, index: u8) -> Result<EasingConfig> {
+        let f = self.request(Command::GetEasingConfig, DataType::SingleValue, vec![index])?;
+        let (words, _) = f.data.as_chunks::<4>();
+        let [a, b, c, d] = words else {
+            return Err(Error::Malformed("easing config is not 16 bytes"));
+        };
+        Ok(EasingConfig {
+            dial_step: u32::from_be_bytes(*a),
+            dial_period: u32::from_be_bytes(*b),
+            backlight_step: u32::from_be_bytes(*c),
+            backlight_period: u32::from_be_bytes(*d),
+        })
+    }
+
+    /// Switch power to all dials on the bus. The command carries no dial index.
+    pub fn set_dial_power(&mut self, on: bool) -> Result<()> {
+        self.request(Command::DialPower, DataType::SingleValue, vec![on as u8])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -186,6 +327,135 @@ mod tests {
         assert_eq!(info.protocol, "A");
         let cmds: Vec<&[u8]> = h.transport().written().iter().map(|w| &w[1..3]).collect();
         assert_eq!(cmds, vec![b"19" as &[u8], b"20", b"21", b"22"]);
+    }
+
+    fn ok_hub(replies: usize) -> Hub<MockTransport> {
+        let mut m = MockTransport::new();
+        for _ in 0..replies {
+            m.reply_status(Status::Ok);
+        }
+        hub(m)
+    }
+
+    fn written(h: &Hub<MockTransport>) -> Vec<String> {
+        h.transport()
+            .written()
+            .iter()
+            .map(|w| String::from_utf8(w.clone()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn set_percent_frame() {
+        let mut h = ok_hub(1);
+        h.set_percent(3, 100).unwrap();
+        assert_eq!(written(&h), [">030400020364\r\n"]);
+    }
+
+    #[test]
+    fn set_percent_rejects_above_100() {
+        let mut h = ok_hub(1);
+        assert!(matches!(h.set_percent(0, 101), Err(Error::InvalidArgument(_))));
+        assert!(h.transport().written().is_empty());
+    }
+
+    #[test]
+    fn set_percent_multiple_frame() {
+        let mut h = ok_hub(1);
+        h.set_percent_multiple(&[(0, 10), (1, 0), (2, 100)]).unwrap();
+        assert_eq!(written(&h), [">0404000600 0A 0100 0264\r\n".replace(' ', "")]);
+    }
+
+    #[test]
+    fn set_percent_multiple_rejects_bad_input() {
+        let mut h = ok_hub(2);
+        assert!(matches!(h.set_percent_multiple(&[]), Err(Error::InvalidArgument(_))));
+        assert!(matches!(
+            h.set_percent_multiple(&[(0, 50), (1, 200)]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(h.transport().written().is_empty());
+    }
+
+    #[test]
+    fn set_raw_frame() {
+        let mut h = ok_hub(1);
+        h.set_raw(1, 0xABCD).unwrap();
+        assert_eq!(written(&h), [">01040003 01ABCD\r\n".replace(' ', "")]);
+    }
+
+    #[test]
+    fn set_backlight_frame() {
+        let mut h = ok_hub(1);
+        h.set_backlight(2, Rgbw::new(0xFF, 0x80, 0x00, 0x10)).unwrap();
+        assert_eq!(written(&h), [">13030005 02FF800010\r\n".replace(' ', "")]);
+    }
+
+    #[test]
+    fn calibrate_frames() {
+        let mut h = ok_hub(2);
+        h.calibrate_max(1, 0x0001_0203).unwrap();
+        h.calibrate_half(1, 0x10).unwrap();
+        assert_eq!(
+            written(&h),
+            [">05040005 0100010203\r\n".replace(' ', ""), ">06040005 0100000010\r\n".replace(' ', "")]
+        );
+    }
+
+    #[test]
+    fn easing_setter_frames() {
+        let mut h = ok_hub(4);
+        h.set_easing_config(
+            0,
+            EasingConfig { dial_step: 1, dial_period: 2, backlight_step: 3, backlight_period: 4 },
+        )
+        .unwrap();
+        assert_eq!(
+            written(&h),
+            [
+                ">14020005 0000000001\r\n".replace(' ', ""),
+                ">15020005 0000000002\r\n".replace(' ', ""),
+                ">16020005 0000000003\r\n".replace(' ', ""),
+                ">17020005 0000000004\r\n".replace(' ', ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn easing_config_decodes() {
+        let mut m = MockTransport::new();
+        m.reply_line(b"<18020010000000020000003200000005000000C8\r\n");
+        let mut h = hub(m);
+        assert_eq!(
+            h.easing_config(1).unwrap(),
+            EasingConfig { dial_step: 2, dial_period: 50, backlight_step: 5, backlight_period: 200 }
+        );
+        assert_eq!(written(&h), [">1802000101\r\n"]);
+    }
+
+    #[test]
+    fn easing_config_rejects_short_reply() {
+        let mut m = MockTransport::new();
+        m.reply_line(b"<1802000400000002\r\n");
+        assert!(matches!(hub(m).easing_config(0), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn dial_power_frames() {
+        let mut h = ok_hub(2);
+        h.set_dial_power(true).unwrap();
+        h.set_dial_power(false).unwrap();
+        assert_eq!(written(&h), [">0A02000101\r\n", ">0A02000100\r\n"]);
+    }
+
+    #[test]
+    fn set_command_error_status() {
+        let mut m = MockTransport::new();
+        m.reply_status(Status::DeviceOffline);
+        assert!(matches!(
+            hub(m).set_percent(5, 50),
+            Err(Error::Status(Status::DeviceOffline))
+        ));
     }
 
     #[test]

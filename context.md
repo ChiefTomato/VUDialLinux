@@ -32,6 +32,13 @@ Derived from the VU-Server source. The reference repo has no license detected by
   - Value: SET_DIAL_PERC_SINGLE 0x03 `[index, percent]`, SET_DIAL_PERC_MULTIPLE 0x04, SET_DIAL_RAW_SINGLE 0x01.
   - Backlight: SET_RGB_BACKLIGHT 0x13 `[index, r, g, b, w]`.
   - Calibration: 0x05 (max), 0x06 (half). Easing: 0x14–0x17, read with 0x18.
+  - Payload layouts (source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py):
+    - 0x01 raw: KEY_VALUE `[index, hi, lo]` (u16 big-endian).
+    - 0x03 percent: KEY_VALUE `[index, percent]`. 0x04: KEY_VALUE, flat `(index, percent)` pairs. The reference does not range-check; `vudial-hw` rejects percent > 100.
+    - 0x13 backlight: MULTIPLE_VALUE `[index, r, g, b, w]`, 0–255 each.
+    - 0x05/0x06 calibration: KEY_VALUE `[index, u32 BE]`.
+    - 0x14–0x17 easing: SINGLE_VALUE `[index, u32 BE]`. 0x18: SINGLE_VALUE `[index]`, reply 16 bytes = 4 × u32 BE (dial step, dial period, backlight step, backlight period).
+    - 0x0A DIAL_POWER: SINGLE_VALUE, one byte 1/0, no dial index (whole bus).
   - E-ink: DISPLAY_CLEAR 0x0D, GOTO_XY 0x0E, IMG_DATA 0x0F, SHOW_IMG 0x10.
   - Info: 0x19 build, 0x20 FW, 0x21 HW, 0x22 protocol version. Each takes a dial index (data type 0x02, 1 byte) and returns an ASCII string for that dial. Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py
 - Serial port: `serialport` 4.10.1 opens TTY ports exclusively by default (TIOCEXCL + flock). A read timeout returns `io::ErrorKind::TimedOut` and a hang-up returns `BrokenPipe`. Verified in the crate source (`src/lib.rs`, `src/posix/tty.rs`, `src/posix/poll.rs`).
@@ -98,17 +105,18 @@ Dependency direction: `vudiald` → `vudial-core` + `vudial-hw`; `vudial-tui` �
 ## Hardware test log
 
 - 2026-11-02, step 3 probe (`cargo run -p vudial-hw --example probe`): hub at `/dev/serial/by-id/usb-FTDI_FT230X_Basic_UART_DQ0148OI-if00-port0`. 1 dial online (slot 0). UID `240063000750524834313020`, FW `20231218`, HW `KaranovicResearch/Hub_and_Dial_G050`, protocol `v1`, build `0ac0d90c14275b982861b624f5803f88b105f4f2`.
+- 2026-11-03, step 4 (`cargo run -p vudial-hw --example dial_ops`): dial 0 percent 0/50/100/0, backlight R/G/B/W/off, easing read + write-back all returned status OK. Easing defaults read: dial step 2, dial period 50, backlight step 5, backlight period 100; unchanged after write-back. Needle positions, backlight colours and easing visually confirmed by the operator. Not run on hardware: calibration (persistent), DIAL_POWER, SET_DIAL_PERC_MULTIPLE (needs > 1 dial).
 
 ## Open questions
 - Minimum update interval clamp: determine from hardware tests (the reference uses a 0.5 s read timeout per set command).
 - Hub address-slot limit for chains with more than 4 dials: verify against hardware. The device map reports 100 slots; the real chain limit is unverified.
 - License.
+- Step 4 leftovers on hardware: full-chain test and SET_DIAL_PERC_MULTIPLE with more than 1 dial; calibration (0x05/0x06) and DIAL_POWER (0x0A) behaviour, incl. whether a rescan is needed after power-on.
 
 ## Project execution steps
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-4. **vudial-hw: dial operations**: percent/raw set, backlight, calibration, easing, power. Manual test across the full chain.
 5. **vudial-hw: e-ink**: image to 1-bit packing, chunked upload, clear/show. Test with a static image.
 6. **vudial-core: config + status schemas**: TOML model keyed by UID, validation, atomic write, status file format.
 7. **vudial-core: data sources**: system metrics, hwmon temperatures, GPU (NVIDIA/AMD), file/FIFO; value normalization to the 0–100 % range per dial.
