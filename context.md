@@ -104,6 +104,18 @@ dist/
 
 Dependency direction: `vudiald` → `vudial-core` + `vudial-hw`; `vudial-tui` → `vudial-core` only (the TUI never opens the serial port).
 
+## Config and status schemas
+
+Defined in `crates/vudial-core/src/{config.rs,status.rs}`; atomic write and paths in `fs.rs`.
+
+- Config `$XDG_CONFIG_HOME/vudial/config.toml` (fallback `$HOME/.config`). Unknown keys are errors. Validated on load and before save.
+  - `[daemon]`: `port` (`"auto"` or absolute path), `min_interval_ms` (default 500, placeholder until step 13).
+  - `[dials."<UID>"]` (UID = uppercase hex): `name`, `interval_ms` (default 1000, >= `min_interval_ms`), `source` (required, tagged by `kind`: `cpu`, `ram`, `disk{mount}`, `net{iface, direction=rx|tx, max bytes/s}`, `temp{sensor}`, `gpu{vendor=nvidia|amd, index, metric=load|memory|temp}`, `file{path}`), `range{min,max}` (default 0–100, min < max), `backlight{r,g,b,w}`, `thresholds[{above, color}]` (strictly ascending), optional `face` (`generated{label,unit}` or `image{path}`), `easing{dial_step,dial_period,backlight_step,backlight_period}`, `calibration{max,half}`.
+  - Paths in `source` and `face` must be absolute; existence is not checked at load.
+  - serde ignores extra keys on internally tagged unit variants, so `cpu`/`ram` are empty struct variants (`Source::Cpu {}`).
+- Status `$XDG_RUNTIME_DIR/vudial/status` (no fallback). Unknown keys ignored. `updated` (unix s), `[hub] path, connected`, `[[dials]] index, uid, name, percent, error`.
+- Atomic write: `.<name>.tmp` in the same dir (mode 0600), fsync, rename, fsync dir. Missing dirs created with mode 0700.
+
 ## Hardware test log
 
 - 2026-11-02, step 3 probe (`cargo run -p vudial-hw --example probe`): hub at `/dev/serial/by-id/usb-FTDI_FT230X_Basic_UART_DQ0148OI-if00-port0`. 1 dial online (slot 0). UID `240063000750524834313020`, FW `20231218`, HW `KaranovicResearch/Hub_and_Dial_G050`, protocol `v1`, build `0ac0d90c14275b982861b624f5803f88b105f4f2`.
@@ -120,7 +132,6 @@ Dependency direction: `vudiald` → `vudial-core` + `vudial-hw`; `vudial-tui` �
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-6. **vudial-core: config + status schemas**: TOML model keyed by UID, validation, atomic write, status file format.
 7. **vudial-core: data sources**: system metrics, hwmon temperatures, GPU (NVIDIA/AMD), file/FIFO; value normalization to the 0–100 % range per dial.
 8. **vudial-core: face renderer**: generate a 200x144 face (label, unit, ticks); support user images.
 9. **vudiald: daemon**: per-dial scheduler, change-only writes, threshold backlight, config watch + SIGHUP reload, status writer, shutdown to zero/off.
