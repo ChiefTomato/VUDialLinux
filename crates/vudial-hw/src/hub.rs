@@ -1,6 +1,6 @@
 //! Hub commands over any [`Transport`].
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::eink::{BYTES_PER_COLUMN, PACKED_LEN};
 use crate::error::{Error, Result};
@@ -9,6 +9,11 @@ use crate::transport::{Transport, transact};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_PERCENT: u8 = 100;
+/// Minimum pause between the end of one request and the start of the next.
+/// Without a pause the hub silently drops the third back-to-back request
+/// relayed to a dial; 50 ms was loss-free in testing (2026-11-04), this
+/// doubles it.
+pub const DEFAULT_REQUEST_GAP: Duration = Duration::from_millis(100);
 /// Pause after each image chunk, as in the reference.
 pub const DEFAULT_CHUNK_DELAY: Duration = Duration::from_millis(200);
 /// Image bytes per IMG_DATA request. The reference sends 1000 plus the dial
@@ -70,6 +75,9 @@ pub struct Hub<T: Transport> {
     transport: T,
     timeout: Duration,
     chunk_delay: Duration,
+    request_gap: Duration,
+    /// End of the previous request, for `request_gap`.
+    last_request: Option<Instant>,
 }
 
 impl<T: Transport> Hub<T> {
@@ -78,6 +86,8 @@ impl<T: Transport> Hub<T> {
             transport,
             timeout: DEFAULT_TIMEOUT,
             chunk_delay: DEFAULT_CHUNK_DELAY,
+            request_gap: DEFAULT_REQUEST_GAP,
+            last_request: None,
         }
     }
 
@@ -91,6 +101,11 @@ impl<T: Transport> Hub<T> {
         self
     }
 
+    pub fn with_request_gap(mut self, gap: Duration) -> Self {
+        self.request_gap = gap;
+        self
+    }
+
     pub fn transport(&self) -> &T {
         &self.transport
     }
@@ -100,12 +115,28 @@ impl<T: Transport> Hub<T> {
     }
 
     fn request(&mut self, cmd: Command, data_type: DataType, data: Vec<u8>) -> Result<Frame> {
-        transact(&mut self.transport, &Frame::new(cmd, data_type, data), self.timeout)
+        if let Some(wait) = self
+            .last_request
+            .and_then(|t| self.request_gap.checked_sub(t.elapsed()))
+        {
+            std::thread::sleep(wait);
+        }
+        let r = transact(&mut self.transport, &Frame::new(cmd, data_type, data), self.timeout);
+        self.last_request = Some(Instant::now());
+        r
     }
 
     /// Re-enumerate dials on the bus.
     pub fn rescan_bus(&mut self) -> Result<()> {
         self.request(Command::RescanBus, DataType::None, vec![])?;
+        Ok(())
+    }
+
+    /// Ask the hub to scan the bus for one unregistered dial and register
+    /// it. Repeat (with a rescan in between) until no new dial appears.
+    /// Changes hub state; not needed for dials that are already registered.
+    pub fn provision(&mut self) -> Result<()> {
+        self.request(Command::ProvisionDevice, DataType::None, vec![])?;
         Ok(())
     }
 
@@ -320,7 +351,37 @@ mod tests {
     use crate::protocol::Status;
 
     fn hub(m: MockTransport) -> Hub<MockTransport> {
-        Hub::new(m).with_timeout(Duration::from_millis(100))
+        Hub::new(m)
+            .with_timeout(Duration::from_millis(100))
+            .with_request_gap(Duration::ZERO)
+    }
+
+    #[test]
+    fn request_gap_spaces_requests() {
+        let gap = Duration::from_millis(40);
+        let mut m = MockTransport::new();
+        m.reply_status(Status::Ok);
+        m.reply_status(Status::Ok);
+        let mut h = hub(m).with_request_gap(gap);
+        let start = Instant::now();
+        h.rescan_bus().unwrap();
+        let first = start.elapsed();
+        h.rescan_bus().unwrap();
+        assert!(first < gap, "first request must not wait");
+        assert!(start.elapsed() >= gap);
+    }
+
+    #[test]
+    fn request_gap_applies_after_error() {
+        let gap = Duration::from_millis(40);
+        let mut m = MockTransport::new();
+        m.reply_status(Status::Busy);
+        m.reply_status(Status::Ok);
+        let mut h = hub(m).with_request_gap(gap);
+        let start = Instant::now();
+        assert!(h.rescan_bus().is_err());
+        h.rescan_bus().unwrap();
+        assert!(start.elapsed() >= gap);
     }
 
     #[test]
@@ -337,6 +398,15 @@ mod tests {
         let mut m = MockTransport::new();
         m.reply_status(Status::Busy);
         assert!(matches!(hub(m).rescan_bus(), Err(Error::Status(Status::Busy))));
+    }
+
+    #[test]
+    fn provision_sends_command_and_accepts_ok() {
+        let mut m = MockTransport::new();
+        m.reply_status(Status::Ok);
+        let mut h = hub(m);
+        h.provision().unwrap();
+        assert_eq!(h.transport().written(), &[b">08010000\r\n".to_vec()]);
     }
 
     #[test]

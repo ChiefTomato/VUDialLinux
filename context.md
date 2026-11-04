@@ -29,6 +29,8 @@ Derived from the VU-Server source. The reference repo has no license detected by
 - Limits: max TX data 1000 bytes, max RX data 5000 bytes. Data type 0x04 is assigned to both KEY_VALUE_PAIR and MULTIPLE_KEY_VALUE.
 - Command codes, data types and status codes: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dials/Comms_Hub_Server.py
   - Discovery: RESCAN_BUS 0x0C, GET_DEVICES_MAP 0x07 (one byte per slot, 0x01 = online, slot index = byte position; the hub returns 100 slots, observed), GET_DEVICE_UID 0x0B (the reference uses the raw hex payload as the UID string).
+  - Provisioning: PROVISION_DEVICE 0x08, data type NONE, status reply. Registers at most one new dial per call (observed). Dials sold separately from a hub must be provisioned once; 4-packs come provisioned (https://docs.vudials.com/api/admin_provision_dials/). The reference sends it 3 times with 0.2 s sleeps, then rescans, only when no dial is found at startup or on an admin request (https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/server_dial_handler.py, https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/server.py). `vudial-hw` loop (`--example provision`): provision, 1 s settle, rescan, repeat until a round adds no dial. With 0.2 s settle the following rescan timed out once. Whether provisioning persists across hub power cycles is undocumented.
+  - Request spacing: the hub silently drops (no reply, no status) the third back-to-back request relayed to a provisioned dial (observed, see test log). `Hub` waits `DEFAULT_REQUEST_GAP` = 100 ms between requests (50 ms tested loss-free, doubled). Replies relayed to dials 1–3 take ~0.21 s; dial 0 and UID requests answer in ~0.01–0.02 s.
   - Value: SET_DIAL_PERC_SINGLE 0x03 `[index, percent]`, SET_DIAL_PERC_MULTIPLE 0x04, SET_DIAL_RAW_SINGLE 0x01.
   - Backlight: SET_RGB_BACKLIGHT 0x13 `[index, r, g, b, w]`.
   - Calibration: 0x05 (max), 0x06 (half). Easing: 0x14–0x17, read with 0x18.
@@ -149,21 +151,25 @@ Implemented in `crates/vudial-core/src/face/`. `face::render(&Face, &Range)` ret
 - 2026-11-03, step 4 (`cargo run -p vudial-hw --example dial_ops`): dial 0 percent 0/50/100/0, backlight R/G/B/W/off, easing read + write-back all returned status OK. Easing defaults read: dial step 2, dial period 50, backlight step 5, backlight period 100; unchanged after write-back. Needle positions, backlight colours and easing visually confirmed by the operator. Not run on hardware: calibration (persistent), DIAL_POWER, SET_DIAL_PERC_MULTIPLE (needs > 1 dial).
 - 2026-11-03, step 5 (`cargo run -p vudial-hw --example eink`): upload with 144x200 packing (25 bytes/column) accepted (status OK, 1.8 s), but the panel showed solid vertical lines on the left and diagonal dashes elsewhere: stride mismatch. Panel is landscape. Switched to 200x144 (18 bytes/column, 990-byte chunks); re-upload accepted (status OK, 1.8 s), visually confirmed by the operator: border, diagonal, top-left and bottom-right blocks correct.
 - 2026-11-04, step 8 (`cargo run -p vudial-core --example face`): first geometry (pivot estimated from a photo) uploaded OK but 0 % and 100 % pointed outside the arc. Geometry replaced with values fitted from `References/blank.png`; re-upload OK; needle at 0/50/100 % (`--example needle`) visually confirmed on the arc ends and middle tick by the operator. Two runs of the face example timed out on the first command after open (`timed out waiting for hub response`); the by-id link was re-created at 18:46 between them. Not reproduced afterwards: probe 5/5, face 3/3 + 1 OK, needle 4/4 OK. Cause unknown.
+- 2026-11-04, dial chain: only slot 0 online although 4 dials are chained. Rescan + map read at 0–5 s after rescan unchanged; map bytes only 00/01. Cause: dials 1–3 not provisioned. `--example provision` registered one dial per round (0.2 s settle: [0] → [0,1] → [0,1,2], then rescan timeout; 1 s settle: [0,1,2] → [0,1,2,3], then no change). Rescan takes 32 ms with 1 dial, 0.6 s with 4. UIDs: slot 1 `350025000650564139323920`, slot 2 `870059000650564139323920`, slot 3 `710069000650564139323920`; same build/FW/HW/protocol as dial 0.
+- 2026-11-04, request spacing (raw serial, info requests to dials 1–3, 3 runs, lost = no reply in 1.5 s): UID→BUILD→FW→HW→PROTO with 0 ms gap: 9/45 lost (HW every time); 50/100/250/500 ms gap: 0/45 each; HW→FW→BUILD with 0 ms gap: 7/27 lost (BUILD). With `DEFAULT_REQUEST_GAP` = 100 ms: probe returns HW info for all 4 dials; needle 50 % and 0 % on dials 0–3 OK, 50 % visually confirmed by the operator.
 - 2026-11-03, step 7 (`cargo run -p vudial-core --example sources`): all sources opened and sampled 5x at 1 s: cpu, ram, disk `/`, file, net eno1/wlan0 rx/tx, 18 hwmon temperatures (nvme x2, k10temp, asusec, spd5118 x2, amdgpu, mt7921_phy0), AMD Radeon 610M (card0) load/memory/temp, NVIDIA RTX 4090 (NVML) load/memory/temp. `asusec T_Sensor` reads 0 °C (likely no probe attached; unverified).
 
 ## Open questions
 - Minimum update interval clamp: determine from hardware tests (the reference uses a 0.5 s read timeout per set command).
-- Hub address-slot limit for chains with more than 4 dials: verify against hardware. The device map reports 100 slots; the real chain limit is unverified.
+- Hub address-slot limit for chains with more than 4 dials: verify against hardware. The device map reports 100 slots; 4 dials verified on 2026-11-04; the real chain limit is unverified.
+- Request gap: exact minimum between 0 and 50 ms; whether set commands (0x03, 0x13, e-ink) are dropped the same way (only info commands tested); why dial 0 answers ~10x faster than dials 1–3.
+- Whether provisioning persists across hub power cycles.
 - License.
-- Intermittent timeout on the first command after opening the port (seen twice on 2026-11-04, cause unknown). Step 10 should retry before treating the hub as gone.
+- Intermittent timeout on the first command after opening the port (seen twice on 2026-11-04, cause unknown, before the request gap existed; possibly the hub still busy). Step 10 should retry before treating the hub as gone.
 - Step 4 leftovers on hardware: full-chain test and SET_DIAL_PERC_MULTIPLE with more than 1 dial; calibration (0x05/0x06) and DIAL_POWER (0x0A) behaviour, incl. whether a rescan is needed after power-on.
 
 ## Project execution steps
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-9. **vudiald: daemon**: per-dial scheduler, change-only writes, threshold backlight, config watch + SIGHUP reload, status writer, shutdown to zero/off.
+9. **vudiald: daemon**: per-dial scheduler, change-only writes, threshold backlight, config watch + SIGHUP reload, status writer, shutdown to zero/off. All hub traffic through one `Hub` (request gap). Never provision automatically.
 10. **vudiald: hot-plug**: hub disconnect detection, reconnect loop, bus rescan, UID re-mapping.
-11. **vudial-tui**: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config.
+11. **vudial-tui**: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config. Provisioning of new dials as an explicit operator action (mechanism TBD: the TUI cannot open the serial port, so it needs a daemon-side trigger without IPC, e.g. a config flag, or a separate CLI command run while the daemon is stopped).
 12. **Packaging**: systemd user unit, udev rule, README install steps for `cargo install`.
 13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions.
