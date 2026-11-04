@@ -13,6 +13,8 @@ pub enum Error {
     NoBaseDir(&'static str),
     /// A data source could not be opened or read.
     Source(String),
+    /// A face image could not be decoded.
+    Image(image::ImageError),
 }
 
 /// One validation failure. `dial` is the UID of the offending dial, if any;
@@ -42,6 +44,7 @@ impl fmt::Display for Error {
             Error::Invalid(i) => write!(f, "invalid config: {i}"),
             Error::NoBaseDir(var) => write!(f, "{var} is not set to an absolute path"),
             Error::Source(why) => write!(f, "source: {why}"),
+            Error::Image(e) => write!(f, "image: {e}"),
         }
     }
 }
@@ -52,6 +55,7 @@ impl std::error::Error for Error {
             Error::Io(e) => Some(e),
             Error::Parse(e) => Some(e),
             Error::Serialize(e) => Some(e),
+            Error::Image(e) => Some(e),
             _ => None,
         }
     }
@@ -78,5 +82,11 @@ impl From<toml::ser::Error> for Error {
 impl From<Invalid> for Error {
     fn from(i: Invalid) -> Self {
         Error::Invalid(i)
+    }
+}
+
+impl From<image::ImageError> for Error {
+    fn from(e: image::ImageError) -> Self {
+        Error::Image(e)
     }
 }

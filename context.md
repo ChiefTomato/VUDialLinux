@@ -133,24 +133,35 @@ Implemented in `crates/vudial-core/src/source/`. `source::open(&Source)` returns
 
 Open: hwmon numbering stability across boots is not documented (kernel hwmon docs make no statement); the `name#N` suffix for duplicate chips depends on it.
 
+## Face renderer
+
+Implemented in `crates/vudial-core/src/face/`. `face::render(&Face, &Range)` returns a 200x144 `GrayImage` (white 255 background, black 0 ink); vudiald packs it with `vudial_hw::eink::pack`. vudial-core depends on vudial-hw only as a dev-dependency (tests, examples), so the panel size is duplicated and a test checks both match.
+
+- Font: embedded 5x7 bitmap (`face/font.rs`), printable ASCII and `°`; other characters render as `?`. Integer scaling; text uses the largest scale that fits, truncated at scale 1.
+- Generated layout: label top (y 36, scale <= 3), scale arc with 11 ticks (major at 0/50/100 %), range min/max below the arc ends (y 126, SI suffix k/M/G), unit bottom centre (y 128, scale <= 2).
+- Geometry from vendor face `References/blank.png` (tick lines fitted, residual < 1 px): pivot (99.5, 224) below the panel, sweep ±40.6° from vertical, ticks from radius 136, major 15 px. Needle alignment at 0/50/100 % confirmed on hardware.
+- `face = image{path}`: PNG/JPEG decoded, scaled and cropped to fill 200x144 (Lanczos3), converted to grayscale.
+- Tools: `cargo run -p vudial-core --example face -- [--png OUT] [LABEL [UNIT [MIN MAX]]]` or `--image PATH` (upload to the first online dial, or save a PNG); `cargo run -p vudial-hw --example needle -- PERCENT [INDEX]` (needle only).
+
 ## Hardware test log
 
 - 2026-11-02, step 3 probe (`cargo run -p vudial-hw --example probe`): hub at `/dev/serial/by-id/usb-FTDI_FT230X_Basic_UART_DQ0148OI-if00-port0`. 1 dial online (slot 0). UID `240063000750524834313020`, FW `20231218`, HW `KaranovicResearch/Hub_and_Dial_G050`, protocol `v1`, build `0ac0d90c14275b982861b624f5803f88b105f4f2`.
 - 2026-11-03, step 4 (`cargo run -p vudial-hw --example dial_ops`): dial 0 percent 0/50/100/0, backlight R/G/B/W/off, easing read + write-back all returned status OK. Easing defaults read: dial step 2, dial period 50, backlight step 5, backlight period 100; unchanged after write-back. Needle positions, backlight colours and easing visually confirmed by the operator. Not run on hardware: calibration (persistent), DIAL_POWER, SET_DIAL_PERC_MULTIPLE (needs > 1 dial).
 - 2026-11-03, step 5 (`cargo run -p vudial-hw --example eink`): upload with 144x200 packing (25 bytes/column) accepted (status OK, 1.8 s), but the panel showed solid vertical lines on the left and diagonal dashes elsewhere: stride mismatch. Panel is landscape. Switched to 200x144 (18 bytes/column, 990-byte chunks); re-upload accepted (status OK, 1.8 s), visually confirmed by the operator: border, diagonal, top-left and bottom-right blocks correct.
+- 2026-11-04, step 8 (`cargo run -p vudial-core --example face`): first geometry (pivot estimated from a photo) uploaded OK but 0 % and 100 % pointed outside the arc. Geometry replaced with values fitted from `References/blank.png`; re-upload OK; needle at 0/50/100 % (`--example needle`) visually confirmed on the arc ends and middle tick by the operator. Two runs of the face example timed out on the first command after open (`timed out waiting for hub response`); the by-id link was re-created at 18:46 between them. Not reproduced afterwards: probe 5/5, face 3/3 + 1 OK, needle 4/4 OK. Cause unknown.
 - 2026-11-03, step 7 (`cargo run -p vudial-core --example sources`): all sources opened and sampled 5x at 1 s: cpu, ram, disk `/`, file, net eno1/wlan0 rx/tx, 18 hwmon temperatures (nvme x2, k10temp, asusec, spd5118 x2, amdgpu, mt7921_phy0), AMD Radeon 610M (card0) load/memory/temp, NVIDIA RTX 4090 (NVML) load/memory/temp. `asusec T_Sensor` reads 0 °C (likely no probe attached; unverified).
 
 ## Open questions
 - Minimum update interval clamp: determine from hardware tests (the reference uses a 0.5 s read timeout per set command).
 - Hub address-slot limit for chains with more than 4 dials: verify against hardware. The device map reports 100 slots; the real chain limit is unverified.
 - License.
+- Intermittent timeout on the first command after opening the port (seen twice on 2026-11-04, cause unknown). Step 10 should retry before treating the hub as gone.
 - Step 4 leftovers on hardware: full-chain test and SET_DIAL_PERC_MULTIPLE with more than 1 dial; calibration (0x05/0x06) and DIAL_POWER (0x0A) behaviour, incl. whether a rescan is needed after power-on.
 
 ## Project execution steps
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-8. **vudial-core: face renderer**: generate a 200x144 face (label, unit, ticks); support user images.
 9. **vudiald: daemon**: per-dial scheduler, change-only writes, threshold backlight, config watch + SIGHUP reload, status writer, shutdown to zero/off.
 10. **vudiald: hot-plug**: hub disconnect detection, reconnect loop, bus rescan, UID re-mapping.
 11. **vudial-tui**: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config.

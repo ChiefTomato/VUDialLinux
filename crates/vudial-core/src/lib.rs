@@ -1,7 +1,9 @@
-//! Shared model for vudiald and vudial-tui: config, status file, file paths.
+//! Shared model for vudiald and vudial-tui: config, status file, file paths,
+//! data sources, face renderer.
 
 pub mod config;
 pub mod error;
+pub mod face;
 pub mod fs;
 pub mod source;
 pub mod status;
