@@ -1,8 +1,12 @@
 //! Dial scheduling and hub traffic. All requests go through one [`Hub`].
 //!
-//! The daemon never provisions dials. A hub I/O error is returned to the
-//! caller as fatal; command timeouts and error statuses are recorded on the
-//! dial and retried on its next interval.
+//! [`Session`] drives the dials over one open hub connection. A hub I/O
+//! error, or [`MAX_TIMEOUTS`] consecutive timeouts, ends the session;
+//! single timeouts and error statuses are recorded on the dial and retried
+//! on its next interval. [`Daemon`] owns the session, reconnects every
+//! [`RECONNECT_INTERVAL`] and re-applies the config on a fresh session.
+//!
+//! The daemon never provisions dials.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -13,7 +17,15 @@ use vudial_core::status::{DialStatus, HubStatus};
 use vudial_core::{Config, Status, face};
 use vudial_hw::{EasingConfig, Error as HwError, Hub, Rgbw, Transport, eink};
 
-/// A hub error that ends the daemon: the port is unusable.
+/// Consecutive request timeouts that end a session.
+pub const MAX_TIMEOUTS: u32 = 3;
+/// Pause between connection attempts.
+pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+/// Interval of the device-map check that detects a silent hub or a changed
+/// bus while no dial traffic is due.
+pub const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A hub error that ends the session: the port is unusable.
 #[derive(Debug)]
 pub struct Fatal(pub HwError);
 
@@ -27,12 +39,27 @@ impl std::error::Error for Fatal {}
 
 pub type Result<T> = std::result::Result<T, Fatal>;
 
-/// Split a hub result into fatal (I/O) and per-dial errors.
-fn split<V>(r: vudial_hw::Result<V>) -> Result<std::result::Result<V, String>> {
+/// Split a hub result into fatal and per-dial errors. I/O errors are
+/// fatal; timeouts become fatal after [`MAX_TIMEOUTS`] in a row (counted in
+/// `timeouts`, reset by any reply).
+fn split<V>(r: vudial_hw::Result<V>, timeouts: &mut u32) -> Result<std::result::Result<V, String>> {
     match r {
         Err(e @ HwError::Io(_)) => Err(Fatal(e)),
-        Err(e) => Ok(Err(e.to_string())),
-        Ok(v) => Ok(Ok(v)),
+        Err(HwError::Timeout) => {
+            *timeouts += 1;
+            if *timeouts >= MAX_TIMEOUTS {
+                return Err(Fatal(HwError::Timeout));
+            }
+            Ok(Err(HwError::Timeout.to_string()))
+        }
+        Err(e) => {
+            *timeouts = 0;
+            Ok(Err(e.to_string()))
+        }
+        Ok(v) => {
+            *timeouts = 0;
+            Ok(Ok(v))
+        }
     }
 }
 
@@ -65,7 +92,8 @@ struct Dial {
     error: String,
 }
 
-pub struct Daemon<T: Transport> {
+/// One open hub connection.
+pub struct Session<T: Transport> {
     hub: Hub<T>,
     hub_path: String,
     config: Config,
@@ -74,18 +102,22 @@ pub struct Daemon<T: Transport> {
     /// Configured online dials by UID.
     dials: BTreeMap<String, Dial>,
     dirty: bool,
+    timeouts: u32,
+    next_probe: Instant,
 }
 
-impl<T: Transport> Daemon<T> {
+impl<T: Transport> Session<T> {
     /// Discover the dials on the bus and apply `config`.
     pub fn start(hub: Hub<T>, hub_path: String, config: Config, now: Instant) -> Result<Self> {
-        let mut d = Daemon {
+        let mut d = Session {
             hub,
             hub_path,
             config: Config::default(),
             bus: Vec::new(),
             dials: BTreeMap::new(),
             dirty: true,
+            timeouts: 0,
+            next_probe: now + PROBE_INTERVAL,
         };
         d.discover()?;
         d.apply_config(config, now)?;
@@ -125,6 +157,8 @@ impl<T: Transport> Daemon<T> {
                 }
                 continue;
             };
+            // A dial that moved to another bus index is treated as new.
+            let prev = prev.filter(|p| p.index == index);
             if let Some(p) = prev.as_ref()
                 && p.cfg == *cfg
                 && self.config.daemon.min_interval_ms == min
@@ -167,7 +201,8 @@ impl<T: Transport> Daemon<T> {
                 backlight_step: e.backlight_step,
                 backlight_period: e.backlight_period,
             };
-            if let Err(e) = split(self.hub.set_easing_config(index, c))? {
+            let r = self.hub.set_easing_config(index, c);
+            if let Err(e) = split(r, &mut self.timeouts)? {
                 errors.push(format!("easing: {e}"));
             }
         }
@@ -176,7 +211,7 @@ impl<T: Transport> Daemon<T> {
         {
             let r = self.hub.calibrate_max(index, c.max);
             let r = r.and_then(|()| self.hub.calibrate_half(index, c.half));
-            if let Err(e) = split(r)? {
+            if let Err(e) = split(r, &mut self.timeouts)? {
                 errors.push(format!("calibration: {e}"));
             }
         }
@@ -189,7 +224,8 @@ impl<T: Transport> Daemon<T> {
                 Ok(img) => match eink::pack(&img) {
                     Err(e) => errors.push(format!("face: {e}")),
                     Ok(packed) => {
-                        if let Err(e) = split(self.hub.upload_image(index, &packed))? {
+                        let r = self.hub.upload_image(index, &packed);
+                        if let Err(e) = split(r, &mut self.timeouts)? {
                             errors.push(format!("face: {e}"));
                         }
                     }
@@ -225,17 +261,24 @@ impl<T: Transport> Daemon<T> {
 
     /// Needle to 0 and backlight off.
     fn park(&mut self, index: u8) -> Result<()> {
-        if let Err(e) = split(self.hub.set_percent(index, 0))? {
+        let r = self.hub.set_percent(index, 0);
+        if let Err(e) = split(r, &mut self.timeouts)? {
             eprintln!("dial {index}: zero needle: {e}");
         }
-        if let Err(e) = split(self.hub.set_backlight(index, Rgbw::OFF))? {
+        let r = self.hub.set_backlight(index, Rgbw::OFF);
+        if let Err(e) = split(r, &mut self.timeouts)? {
             eprintln!("dial {index}: backlight off: {e}");
         }
         Ok(())
     }
 
-    /// Update every dial that is due at `now`.
+    /// Update every dial that is due at `now`, and check the bus every
+    /// [`PROBE_INTERVAL`].
     pub fn tick(&mut self, now: Instant) -> Result<()> {
+        if now >= self.next_probe {
+            self.next_probe = now + PROBE_INTERVAL;
+            self.probe(now)?;
+        }
         let uids: Vec<String> = self
             .dials
             .iter()
@@ -251,6 +294,22 @@ impl<T: Transport> Daemon<T> {
             }
             self.dials.insert(uid, dial);
             r?;
+        }
+        Ok(())
+    }
+
+    /// Read the device map. Detects a hub that stopped answering while no
+    /// dial traffic is due; if the online set differs from the known bus,
+    /// rediscover and re-apply the config.
+    fn probe(&mut self, now: Instant) -> Result<()> {
+        let r = self.hub.online_dials();
+        let Ok(online) = split(r, &mut self.timeouts)? else {
+            return Ok(());
+        };
+        if online != self.bus.iter().map(|(i, _)| *i).collect::<Vec<_>>() {
+            eprintln!("device map changed: {online:?}; rediscovering");
+            self.discover()?;
+            self.apply_config(self.config.clone(), now)?;
         }
         Ok(())
     }
@@ -286,14 +345,16 @@ impl<T: Transport> Daemon<T> {
         };
         let mut errors = Vec::new();
         if dial.percent != Some(percent) {
-            match split(self.hub.set_percent(dial.index, percent))? {
+            let r = self.hub.set_percent(dial.index, percent);
+            match split(r, &mut self.timeouts)? {
                 Ok(()) => dial.percent = Some(percent),
                 Err(e) => errors.push(format!("needle: {e}")),
             }
         }
         let color = backlight_for(&dial.cfg, value);
         if dial.color != Some(color) {
-            match split(self.hub.set_backlight(dial.index, color))? {
+            let r = self.hub.set_backlight(dial.index, color);
+            match split(r, &mut self.timeouts)? {
                 Ok(()) => dial.color = Some(color),
                 Err(e) => errors.push(format!("backlight: {e}")),
             }
@@ -302,9 +363,9 @@ impl<T: Transport> Daemon<T> {
         Ok(())
     }
 
-    /// Earliest time a dial is due, if any dial is configured.
-    pub fn next_due(&self) -> Option<Instant> {
-        self.dials.values().map(|d| d.next_due).min()
+    /// Earliest time a dial or the probe is due.
+    pub fn next_due(&self) -> Instant {
+        self.dials.values().map(|d| d.next_due).fold(self.next_probe, Instant::min)
     }
 
     /// True once after the status changed.
@@ -344,6 +405,133 @@ impl<T: Transport> Daemon<T> {
     #[cfg(test)]
     fn hub(&self) -> &Hub<T> {
         &self.hub
+    }
+}
+
+/// Opens a hub for a `daemon.port` setting; returns the hub and its path.
+pub type Connect<T> = Box<dyn FnMut(&str) -> vudial_hw::Result<(Hub<T>, String)>>;
+
+/// Owns the current [`Session`], if any, and reconnects when it ends.
+pub struct Daemon<T: Transport> {
+    connect: Connect<T>,
+    config: Config,
+    session: Option<Session<T>>,
+    next_connect: Instant,
+    /// Last connection error, logged only when it changes.
+    connect_error: String,
+    /// Path of the last connected hub, kept in the status while disconnected.
+    path: String,
+    dirty: bool,
+}
+
+impl<T: Transport> Daemon<T> {
+    /// No connection is attempted until the first [`Daemon::tick`].
+    pub fn new(config: Config, connect: Connect<T>, now: Instant) -> Self {
+        Daemon {
+            connect,
+            config,
+            session: None,
+            next_connect: now,
+            connect_error: String::new(),
+            path: String::new(),
+            dirty: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn connected(&self) -> bool {
+        self.session.is_some()
+    }
+
+    fn lose(&mut self, e: Fatal, now: Instant) {
+        eprintln!("hub lost: {e}");
+        self.session = None;
+        self.next_connect = now + RECONNECT_INTERVAL;
+        self.dirty = true;
+    }
+
+    fn try_connect(&mut self, now: Instant) {
+        self.next_connect = now + RECONNECT_INTERVAL;
+        let (hub, path) = match (self.connect)(&self.config.daemon.port) {
+            Ok(c) => c,
+            Err(e) => {
+                let e = e.to_string();
+                if e != self.connect_error {
+                    eprintln!("hub not available, retrying every {}s: {e}", RECONNECT_INTERVAL.as_secs());
+                    self.connect_error = e;
+                }
+                return;
+            }
+        };
+        self.connect_error.clear();
+        eprintln!("opened {path}");
+        self.path = path.clone();
+        self.dirty = true;
+        match Session::start(hub, path, self.config.clone(), now) {
+            Ok(s) => self.session = Some(s),
+            Err(e) => self.lose(e, now),
+        }
+    }
+
+    /// Replace the config. A changed `daemon.port` reconnects.
+    pub fn apply_config(&mut self, config: Config, now: Instant) {
+        let port_changed = config.daemon.port != self.config.daemon.port;
+        self.config = config;
+        if port_changed && self.session.is_some() {
+            eprintln!("daemon.port changed, reconnecting");
+            self.shutdown();
+            self.session = None;
+            self.next_connect = now;
+            self.dirty = true;
+            return;
+        }
+        if let Some(s) = self.session.as_mut()
+            && let Err(e) = s.apply_config(self.config.clone(), now)
+        {
+            self.lose(e, now);
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        if self.session.is_none() && now >= self.next_connect {
+            self.try_connect(now);
+        }
+        if let Some(s) = self.session.as_mut()
+            && let Err(e) = s.tick(now)
+        {
+            self.lose(e, now);
+        }
+    }
+
+    /// When the next dial update, probe or connection attempt is due.
+    pub fn next_due(&self) -> Instant {
+        self.session.as_ref().map_or(self.next_connect, Session::next_due)
+    }
+
+    /// True once after the status changed.
+    pub fn take_dirty(&mut self) -> bool {
+        let s = self.session.as_mut().is_some_and(Session::take_dirty);
+        std::mem::take(&mut self.dirty) | s
+    }
+
+    pub fn status(&self, updated: u64) -> Status {
+        match &self.session {
+            Some(s) => s.status(updated),
+            None => Status {
+                updated,
+                hub: HubStatus { path: self.path.clone(), connected: false },
+                dials: Vec::new(),
+            },
+        }
+    }
+
+    /// Park every online dial; hub errors are logged.
+    pub fn shutdown(&mut self) {
+        if let Some(s) = self.session.as_mut()
+            && let Err(e) = s.shutdown()
+        {
+            eprintln!("shutdown: {e}");
+        }
     }
 }
 
@@ -432,15 +620,18 @@ mod tests {
         c
     }
 
-    fn start(m: MockTransport, c: Config, now: Instant) -> Daemon<MockTransport> {
-        let hub = Hub::new(m)
-            .with_request_gap(Duration::ZERO)
-            .with_timeout(Duration::from_millis(10));
-        Daemon::start(hub, "/dev/null".into(), c, now).unwrap()
+    fn start(m: MockTransport, c: Config, now: Instant) -> Session<MockTransport> {
+        Session::start(mock_hub(m), "/dev/null".into(), c, now).unwrap()
     }
 
     /// Requests written after discovery (4 requests).
-    fn sent(d: &Daemon<MockTransport>) -> Vec<String> {
+    fn mock_hub(m: MockTransport) -> Hub<MockTransport> {
+        Hub::new(m)
+            .with_request_gap(Duration::ZERO)
+            .with_timeout(Duration::from_millis(10))
+    }
+
+    fn sent(d: &Session<MockTransport>) -> Vec<String> {
         d.hub().transport().written()[4..]
             .iter()
             .map(|w| String::from_utf8_lossy(w).trim_end().to_string())
@@ -496,7 +687,7 @@ mod tests {
         std::fs::write(&f, "20").unwrap();
         d.tick(now + Duration::from_millis(999)).unwrap();
         assert_eq!(sent(&d).len(), 2);
-        assert_eq!(d.next_due(), Some(now + Duration::from_secs(1)));
+        assert_eq!(d.next_due(), now + Duration::from_secs(1));
     }
 
     #[test]
@@ -573,8 +764,16 @@ mod tests {
 
     #[test]
     fn io_error_is_fatal() {
-        assert!(split::<()>(Err(HwError::Io(std::io::ErrorKind::BrokenPipe.into()))).is_err());
-        assert!(matches!(split::<()>(Err(HwError::Timeout)), Ok(Err(_))));
+        let mut n = 0;
+        assert!(split::<()>(Err(HwError::Io(std::io::ErrorKind::BrokenPipe.into())), &mut n).is_err());
+        assert!(matches!(split::<()>(Err(HwError::Timeout), &mut n), Ok(Err(_))));
+        assert!(matches!(split::<()>(Err(HwError::Timeout), &mut n), Ok(Err(_))));
+        assert!(matches!(split::<()>(Ok(()), &mut n), Ok(Ok(()))));
+        assert_eq!(n, 0, "a reply resets the count");
+        for _ in 1..MAX_TIMEOUTS {
+            assert!(split::<()>(Err(HwError::Timeout), &mut n).is_ok());
+        }
+        assert!(split::<()>(Err(HwError::Timeout), &mut n).is_err());
     }
 
     #[test]
@@ -585,5 +784,93 @@ mod tests {
         let mut d = start(m, Config::default(), now);
         d.shutdown().unwrap();
         assert_eq!(sent(&d), [needle(0, 0), light(0, 0), needle(1, 0), light(1, 0)]);
+    }
+
+    /// Connector handing out queued mocks; errors when the queue is empty.
+    fn connector(mocks: Vec<MockTransport>) -> (Connect<MockTransport>, std::rc::Rc<std::cell::Cell<u32>>) {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let c = std::rc::Rc::clone(&calls);
+        let mut mocks = std::collections::VecDeque::from(mocks);
+        let f = move |_: &str| {
+            c.set(c.get() + 1);
+            match mocks.pop_front() {
+                Some(m) => Ok((mock_hub(m), "/dev/mock".to_string())),
+                None => Err(HwError::Io(std::io::ErrorKind::NotFound.into())),
+            }
+        };
+        (Box::new(f), calls)
+    }
+
+    #[test]
+    fn retries_connection_every_interval() {
+        let (connect, calls) = connector(vec![]);
+        let now = Instant::now();
+        let mut d = Daemon::new(Config::default(), connect, now);
+        d.tick(now);
+        assert_eq!(calls.get(), 1);
+        assert!(!d.connected());
+        assert_eq!(d.next_due(), now + RECONNECT_INTERVAL);
+        d.tick(now + Duration::from_secs(1));
+        assert_eq!(calls.get(), 1);
+        d.tick(now + RECONNECT_INTERVAL);
+        assert_eq!(calls.get(), 2);
+        assert!(!d.status(0).hub.connected);
+    }
+
+    #[test]
+    fn reconnects_after_repeated_timeouts() {
+        let t = TempDir::new("reconnect");
+        let f = t.0.join("v");
+        std::fs::write(&f, "40").unwrap();
+        // First hub: discovery, then no replies at all.
+        let mut second = discovery();
+        ok(&mut second, 2);
+        let (connect, calls) = connector(vec![discovery(), second]);
+        let now = Instant::now();
+        let mut d = Daemon::new(config(&[(UID0, file_dial(&f))]), connect, now);
+
+        d.tick(now); // connect; needle + backlight time out (2)
+        assert!(d.connected());
+        assert!(d.status(0).dials[0].error.contains("timed out"));
+        let t1 = now + Duration::from_secs(1);
+        d.tick(t1); // needle times out (3): session ends
+        assert!(!d.connected());
+        assert!(d.take_dirty());
+        assert!(!d.status(0).hub.connected);
+        assert_eq!(d.status(0).hub.path, "/dev/mock");
+
+        d.tick(t1 + RECONNECT_INTERVAL); // reconnect, rediscover, write
+        assert_eq!(calls.get(), 2);
+        assert!(d.connected());
+        let s = d.status(0);
+        assert_eq!((s.dials[0].percent, s.dials[0].error.as_str()), (40, ""));
+    }
+
+    #[test]
+    fn probe_rediscovers_changed_bus() {
+        let mut m = discovery();
+        m.reply_line(b"<07030003010101\r\n").end_reply(); // probe: 0, 1, 2 online
+        m.reply_status(HwStatus::Ok); // rescan
+        m.reply_line(b"<07030003010101\r\n").end_reply();
+        m.reply_line(b"<0B020001AA\r\n").end_reply();
+        m.reply_line(b"<0B020001BB\r\n").end_reply();
+        m.reply_line(b"<0B020001CC\r\n").end_reply();
+        let now = Instant::now();
+        let mut d = start(m, Config::default(), now);
+        assert_eq!(d.status(0).dials.len(), 2);
+        d.tick(now + PROBE_INTERVAL).unwrap();
+        let uids: Vec<_> = d.status(0).dials.into_iter().map(|d| d.uid).collect();
+        assert_eq!(uids, ["AA", "BB", "CC"]);
+    }
+
+    #[test]
+    fn probe_with_unchanged_bus_sends_only_map_request() {
+        let mut m = discovery();
+        m.reply_line(b"<070300020101\r\n").end_reply();
+        let now = Instant::now();
+        let mut d = start(m, Config::default(), now);
+        d.tick(now + PROBE_INTERVAL).unwrap();
+        assert_eq!(sent(&d).len(), 1);
+        assert_eq!(d.next_due(), now + 2 * PROBE_INTERVAL);
     }
 }

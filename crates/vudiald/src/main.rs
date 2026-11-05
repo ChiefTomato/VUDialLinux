@@ -1,13 +1,15 @@
 //! vudiald: owns the hub's serial port and drives the dials from the config.
 //!
 //! No network or IPC listener. Input: the config file (watched, and
-//! re-read on SIGHUP). Output: the status file. SIGTERM/SIGINT park all
-//! dials (needle 0, backlight off) and exit.
+//! re-read on SIGHUP). Output: the status file. Waits for the hub if it is
+//! absent and reconnects when it is lost. SIGTERM/SIGINT park all dials
+//! (needle 0, backlight off) and exit.
 //!
 //! Usage: vudiald [--config PATH]
 
 mod daemon;
 
+use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -19,9 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use notify::{RecursiveMode, Watcher};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use vudial_core::config::PORT_AUTO;
-use vudial_core::status::HubStatus;
 use vudial_core::{Config, Status, fs};
-use vudial_hw::{Hub, SerialTransport};
+use vudial_hw::{Error as HwError, Hub, SerialTransport};
 
 use daemon::Daemon;
 
@@ -106,18 +107,20 @@ fn run() -> Result<(), BoxError> {
     let mut watcher = notify::recommended_watcher(tx)?;
     watcher.watch(config_dir, RecursiveMode::NonRecursive)?;
 
-    let port_setting = config.daemon.port.clone();
-    let port = if config.daemon.port == PORT_AUTO {
-        SerialTransport::find()?
-            .into_iter()
-            .next()
-            .ok_or("no hub with VID 0403 / PID 6015 attached")?
-    } else {
-        config.daemon.port.clone()
-    };
-    eprintln!("opening {port}");
-    let hub = Hub::new(SerialTransport::open(&port)?);
-    let mut d = Daemon::start(hub, port.clone(), config, Instant::now())?;
+    let connect = Box::new(|setting: &str| {
+        let path = if setting == PORT_AUTO {
+            SerialTransport::find()?.into_iter().next().ok_or_else(|| {
+                HwError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no hub with VID 0403 / PID 6015 attached",
+                ))
+            })?
+        } else {
+            setting.to_string()
+        };
+        Ok((Hub::new(SerialTransport::open(&path)?), path))
+    });
+    let mut d = Daemon::new(config, connect, Instant::now());
 
     let is_config = |ev: notify::Result<notify::Event>| match ev {
         // Reading the file (also our own reload) raises access events.
@@ -132,57 +135,43 @@ fn run() -> Result<(), BoxError> {
     };
     let mut last_status: Option<Instant> = None;
     let mut reload = false;
-    let result = (|| -> Result<(), BoxError> {
-        while !term.load(Ordering::SeqCst) {
-            reload |= hup.swap(false, Ordering::SeqCst);
-            while let Ok(ev) = events.try_recv() {
-                reload |= is_config(ev);
-            }
-            if std::mem::take(&mut reload) {
-                match load_config(&config_path) {
-                    Ok(c) => {
-                        if c.daemon.port != port_setting {
-                            eprintln!("daemon.port changed; takes effect on restart");
-                        }
-                        eprintln!("config reloaded");
-                        d.apply_config(c, Instant::now())?;
-                    }
-                    Err(e) => eprintln!("config not reloaded, keeping previous: {e}"),
+    while !term.load(Ordering::SeqCst) {
+        reload |= hup.swap(false, Ordering::SeqCst);
+        while let Ok(ev) = events.try_recv() {
+            reload |= is_config(ev);
+        }
+        if std::mem::take(&mut reload) {
+            match load_config(&config_path) {
+                Ok(c) => {
+                    eprintln!("config reloaded");
+                    d.apply_config(c, Instant::now());
                 }
-            }
-
-            let now = Instant::now();
-            d.tick(now)?;
-
-            let since = last_status.map(|t| now.duration_since(t));
-            let due = since.is_none_or(|s| s >= STATUS_HEARTBEAT)
-                || (since.is_some_and(|s| s >= STATUS_MIN_PERIOD) && d.take_dirty());
-            if due {
-                d.take_dirty();
-                write_status(&status_path, &d.status(unix_now()));
-                last_status = Some(now);
-            }
-
-            let wait = d
-                .next_due()
-                .map_or(MAX_WAIT, |t| t.saturating_duration_since(Instant::now()))
-                .min(MAX_WAIT);
-            if let Ok(ev) = events.recv_timeout(wait) {
-                reload |= is_config(ev);
+                Err(e) => eprintln!("config not reloaded, keeping previous: {e}"),
             }
         }
-        eprintln!("shutting down");
-        d.shutdown()?;
-        Ok(())
-    })();
 
-    write_status(
-        &status_path,
-        &Status {
-            updated: unix_now(),
-            hub: HubStatus { path: port, connected: false },
-            dials: Vec::new(),
-        },
-    );
-    result
+        let now = Instant::now();
+        d.tick(now);
+
+        let since = last_status.map(|t| now.duration_since(t));
+        let due = since.is_none_or(|s| s >= STATUS_HEARTBEAT)
+            || (since.is_some_and(|s| s >= STATUS_MIN_PERIOD) && d.take_dirty());
+        if due {
+            d.take_dirty();
+            write_status(&status_path, &d.status(unix_now()));
+            last_status = Some(now);
+        }
+
+        let wait = d.next_due().saturating_duration_since(Instant::now()).min(MAX_WAIT);
+        if let Ok(ev) = events.recv_timeout(wait) {
+            reload |= is_config(ev);
+        }
+    }
+    eprintln!("shutting down");
+    d.shutdown();
+    let mut status = d.status(unix_now());
+    status.hub.connected = false;
+    status.dials.clear();
+    write_status(&status_path, &status);
+    Ok(())
 }
