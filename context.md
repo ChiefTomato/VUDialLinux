@@ -45,6 +45,7 @@ Derived from the VU-Server source. The reference repo has no license detected by
   - Info: 0x19 build, 0x20 FW, 0x21 HW, 0x22 protocol version. Each takes a dial index (data type 0x02, 1 byte) and returns an ASCII string for that dial. Source: https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py
 - Serial port: `serialport` 4.10.1 opens TTY ports exclusively by default (TIOCEXCL + flock). A read timeout returns `io::ErrorKind::TimedOut` and a hang-up returns `BrokenPipe`. Verified in the crate source (`src/lib.rs`, `src/posix/tty.rs`, `src/posix/poll.rs`).
 - E-ink image: the docs state "Size: 144 x 200" without axis order (https://docs.vudials.com/api/dial_UID_image_set/). The panel is landscape: 200 wide x 144 high (inferred from hardware, see test log). Packing (https://raw.githubusercontent.com/SasaKaranovic/VU-Server/master/dial_driver.py): column-major, x outer, 18 bytes per column, 8 vertical pixels per byte, top pixel = MSB, pixel > 127 = 1; 3600 bytes total. Sent in 1000-byte chunks with a 0.2 s delay after each chunk.
+  - E-ink hold-back: set commands sent right after SHOW_IMG were acknowledged OK by the hub but not executed by the dial (needle and backlight, 0 s delay); after 0.5 s they were (2026-11-05). `Hub` holds back every request addressed to that dial for `DEFAULT_EINK_SETTLE` = 1 s after SHOW_IMG; other dials and bus commands are not held back.
   - Upload sequence: DISPLAY_CLEAR `[index, 0=white|1=black]`, GOTO_XY `[index, x u16 BE, y u16 BE]` = (0, 0), IMG_DATA `[index] + chunk` repeated, SHOW_IMG `[index]`. All SINGLE_VALUE.
   - The reference IMG_DATA frame is 1001 data bytes (index + 1000), above the 1000-byte TX limit. `vudial-hw` sends 990-byte chunks (55 columns) instead.
 
@@ -157,7 +158,8 @@ Implemented in `crates/vudiald/src/{main.rs,daemon.rs}`. Usage: `vudiald [--conf
 - Reload: config dir watched with `notify` (atomic saves replace the file by rename); access events are ignored, since reading the file raises them. SIGHUP also reloads. Invalid config is logged and the previous one kept. Unchanged dials keep state; dials removed from the config are parked. Samplers are kept when `source` is unchanged. A changed `daemon.port` parks the dials and reconnects.
 - Status: written on change (at most 1/s) and every 5 s. Lists all online dials; unconfigured ones have an empty name. While disconnected and on exit: `connected = false`, no dials, last hub path.
 - Shutdown: every online dial (configured or not) set to 0 % and backlight off.
-- Face upload (~1.8 s per dial) happens on every daemon start; the daemon cannot read back what the panel shows.
+- Face cache: `$XDG_STATE_HOME/vudial/faces` (fallback `~/.local/state/vudial/faces`), TOML UID → FNV-1a 64 hash of the packed image. A face is uploaded only when its hash differs (start, reconnect, config change). Deleting the file forces a redraw on the next start; the daemon cannot see if something else drew on a panel.
+- Resend: needle and backlight are resent every 30 s (`RESEND_INTERVAL`) even when unchanged, since the hub's OK does not confirm the dial executed a set command.
 
 ## TUI
 
@@ -197,7 +199,9 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - 2026-11-05, step 9 (`vudiald --config` with a test config: cpu with thresholds at 500 ms, two file sources, ram, generated face on dial 3): all 4 dials discovered and configured, status file written; file value 20 → 85 reflected in status within 2 s; config edit reloaded only the changed dial; invalid TOML rejected with previous config kept; SIGHUP reload; SIGTERM parked all dials and wrote `connected = false`. First run found a reload loop (inotify access events from reading the config), fixed by ignoring access events. Re-run with a timed sequence (start, file values 20 → 85 and 60 → 10, backlight change via config edit, SIGTERM at 30 s): generated face on dial 3, threshold/base backlights, needle moves, reload colour change and shutdown to 0 %/off all visually confirmed by the operator.
 - 2026-11-05, step 10 (vudiald running with the 4-dial test config, USB cable unplugged ~10 s and replugged): unplug gave an I/O error → session ended, `connected = false`; retries logged "no hub ... attached"; first open after replug timed out on rescan twice (initial + retry) → session ended; next attempt 2 s later connected, all 4 dials rediscovered and reconfigured. Face redraw, needles and backlights restored, visually confirmed by the operator. SIGTERM afterwards parked all dials.
 - 2026-11-05, step 11 provisioning trigger (4 provisioned dials, no unprovisioned dial available): request file present before start deleted and logged, not run; request `id = 42` written while running: status `running` within 0.5 s, then `done`, `added = []`, 4 dials, request file deleted; `vudiald --provision` while the daemon ran: "Device or resource busy" with hint, exit 1; `--provision` with the daemon stopped: 4 online before, `added: 0`, exit 0. The dial-added path is tested only with the mock hub.
-- 2026-11-05, step 11 TUI: list, editor (cpu/ram/gpu/temp sources, generated faces on all 4 dials), save + daemon reload confirmed working by the operator. On the following daemon restart: all 4 faces were redrawn (by design so far) and one dial's backlight was not set correctly (under investigation).
+- 2026-11-05, step 11 TUI: list, editor (cpu/ram/gpu/temp sources, generated faces on all 4 dials), save + daemon reload confirmed working by the operator. On the following daemon restart: all 4 faces were redrawn (by design so far) and one dial's backlight was not set correctly (dial 3, the last face uploaded).
+- 2026-11-05, e-ink then set (`cargo run -p vudial-hw --example eink_then_set`, dial 3, face upload then needle 80 % + backlight after a delay): 0 s: neither needle nor backlight executed although both replies were OK; 0.5, 1, 2, 3 s: executed, visually confirmed by the operator. W-only backlight `0,0,0,60` (2 s trial) did not light visibly; needle moved.
+- 2026-11-05, face cache + hold-back (two daemon runs, empty cache first): run 1 drew all 4 faces, all backlights correct incl. dial 3; run 2 logged "face unchanged, not redrawn" for all 4, no redraw, needles and backlights restored at once. Visually confirmed by the operator.
 - 2026-11-03, step 7 (`cargo run -p vudial-core --example sources`): all sources opened and sampled 5x at 1 s: cpu, ram, disk `/`, file, net eno1/wlan0 rx/tx, 18 hwmon temperatures (nvme x2, k10temp, asusec, spd5118 x2, amdgpu, mt7921_phy0), AMD Radeon 610M (card0) load/memory/temp, NVIDIA RTX 4090 (NVML) load/memory/temp. `asusec T_Sensor` reads 0 °C (likely no probe attached; unverified).
 
 ## Open questions
@@ -205,6 +209,8 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - Hub address-slot limit for chains with more than 4 dials: verify against hardware. The device map reports 100 slots; 4 dials verified on 2026-11-04; the real chain limit is unverified.
 - Request gap: exact minimum between 0 and 50 ms for info requests; whether e-ink commands (0x0D–0x10) are dropped without a gap; why dial 0 answers info requests ~10x faster than dials 1–3. Set commands (0x03, 0x13, 0x04) need no gap (2026-11-05 test). Re-validation result: the reference uses per-dial 0x03 with no sleep, which rules out explanation (a), a single 0x04; the drop affects info requests, not set commands (explanation (c)). Decision: the gap is skipped only between verified set commands (`hub::gap_free`); all other commands keep it until tested.
 - Whether provisioning persists across hub power cycles.
+- W backlight channel: `0,0,0,60` did not light visibly on 2026-11-05, while step 4 (2026-11-03) confirmed W alone; the value used in step 4 is not recorded. Check W at 255 and whether W needs a minimum level.
+- E-ink hold-back: exact settle time between 0 and 0.5 s; whether it depends on image content.
 - Provisioning via request file / `--provision` with an actually unprovisioned dial: untested on hardware (no spare dial); the loop itself was verified with `--example provision` on 2026-11-04.
 - License.
 - Intermittent timeout on the first command after opening the port (seen twice on 2026-11-04; reproduced on 2026-11-05 right after replugging the hub, where both the rescan and its retry timed out). Likely the hub still starting up; exact settle time unknown. Handled by the reconnect loop (next attempt after 2 s succeeded).
@@ -215,8 +221,6 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-11. **vudial-tui** (implemented, see TUI; open: avoid face redraw on every daemon start, lost backlight after face upload)
-11c. **vudial-tui** original scope: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config, "Provision new dials" action (writes the request file, shows the `[provision]` result).
 12. **Packaging**: systemd user unit, udev rule, README install steps for `cargo install`.
 13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions. Re-validate the request gap (see Open questions).
 14. Address open questions.

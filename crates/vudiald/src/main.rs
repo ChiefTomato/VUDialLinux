@@ -12,6 +12,7 @@
 //! port, so it fails while the daemon is running.
 
 mod daemon;
+mod faces;
 
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -198,7 +199,14 @@ fn run() -> Result<(), BoxError> {
         eprintln!("{}: request from before startup deleted, not run", request_path.display());
     }
 
-    let mut d = Daemon::new(config, Box::new(open_hub), Instant::now());
+    let faces = match fs::faces_path() {
+        Ok(p) => faces::FaceCache::load(p),
+        Err(e) => {
+            eprintln!("face cache disabled: {e}");
+            faces::FaceCache::in_memory()
+        }
+    };
+    let mut d = Daemon::new(config, Box::new(open_hub), faces, Instant::now());
 
     // Which watched files changed: (config, provision request).
     let classify = |ev: notify::Result<notify::Event>| match ev {

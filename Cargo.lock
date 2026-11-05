@@ -2099,6 +2099,7 @@ version = "0.1.0"
 dependencies = [
  "notify",
  "signal-hook 0.4.6",
+ "toml",
  "vudial-core",
  "vudial-hw",
 ]

@@ -8,7 +8,9 @@
 //!
 //! The daemon never provisions dials.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use vudial_core::config::{Color, DialConfig};
@@ -18,6 +20,15 @@ use vudial_core::{Config, Status, face};
 use vudial_hw::hub::PROVISION_SETTLE;
 use vudial_hw::{EasingConfig, Error as HwError, Hub, Rgbw, Transport, eink};
 
+use crate::faces::{self, FaceCache};
+
+/// Shared between sessions: survives reconnects.
+pub type Faces = Rc<RefCell<FaceCache>>;
+
+/// Needle and backlight are resent this often even when unchanged: the hub
+/// acknowledges set commands without confirming the dial executed them
+/// (seen lost right after an e-ink refresh, 2026-11-05).
+pub const RESEND_INTERVAL: Duration = Duration::from_secs(30);
 /// Consecutive request timeouts that end a session.
 pub const MAX_TIMEOUTS: u32 = 3;
 /// Pause between connection attempts.
@@ -96,6 +107,8 @@ struct Dial {
     color: Option<Rgbw>,
     /// Last sampled source value, for the status.
     value: Option<f64>,
+    /// When needle and backlight are next sent even if unchanged.
+    resend_at: Instant,
     error: String,
 }
 
@@ -112,11 +125,12 @@ pub struct Session<T: Transport> {
     timeouts: u32,
     next_probe: Instant,
     provision_settle: Duration,
+    faces: Faces,
 }
 
 impl<T: Transport> Session<T> {
     /// Discover the dials on the bus and apply `config`.
-    pub fn start(hub: Hub<T>, hub_path: String, config: Config, now: Instant) -> Result<Self> {
+    pub fn start(hub: Hub<T>, hub_path: String, config: Config, faces: Faces, now: Instant) -> Result<Self> {
         let mut d = Session {
             hub,
             hub_path,
@@ -127,6 +141,7 @@ impl<T: Transport> Session<T> {
             timeouts: 0,
             next_probe: now + PROBE_INTERVAL,
             provision_settle: PROVISION_SETTLE,
+            faces,
         };
         d.discover()?;
         d.apply_config(config, now)?;
@@ -233,9 +248,15 @@ impl<T: Transport> Session<T> {
                 Ok(img) => match eink::pack(&img) {
                     Err(e) => errors.push(format!("face: {e}")),
                     Ok(packed) => {
-                        let r = self.hub.upload_image(index, &packed);
-                        if let Err(e) = split(r, &mut self.timeouts)? {
-                            errors.push(format!("face: {e}"));
+                        let h = faces::hash(&packed);
+                        if self.faces.borrow().shows(uid, &h) {
+                            eprintln!("dial {index} ({uid}): face unchanged, not redrawn");
+                        } else {
+                            let r = self.hub.upload_image(index, &packed);
+                            match split(r, &mut self.timeouts)? {
+                                Ok(()) => self.faces.borrow_mut().set(uid, h),
+                                Err(e) => errors.push(format!("face: {e}")),
+                            }
                         }
                     }
                 },
@@ -258,6 +279,7 @@ impl<T: Transport> Session<T> {
             percent,
             color,
             value: None,
+            resend_at: now + RESEND_INTERVAL,
             error: errors.join("; "),
         };
         if dial.sampler.is_none() {
@@ -297,7 +319,7 @@ impl<T: Transport> Session<T> {
             .collect();
         for uid in uids {
             let mut dial = self.dials.remove(&uid).expect("listed above");
-            let r = self.update(&mut dial);
+            let r = self.update(&mut dial, now);
             dial.next_due += dial.interval;
             if dial.next_due <= now {
                 dial.next_due = now + dial.interval;
@@ -342,16 +364,16 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    fn update(&mut self, dial: &mut Dial) -> Result<()> {
+    fn update(&mut self, dial: &mut Dial, now: Instant) -> Result<()> {
         let before = (dial.percent, dial.color, dial.value, dial.error.clone());
-        let r = self.update_inner(dial);
+        let r = self.update_inner(dial, now);
         if before != (dial.percent, dial.color, dial.value, dial.error.clone()) {
             self.dirty = true;
         }
         r
     }
 
-    fn update_inner(&mut self, dial: &mut Dial) -> Result<()> {
+    fn update_inner(&mut self, dial: &mut Dial, now: Instant) -> Result<()> {
         if dial.sampler.is_none() && !open_sampler(dial) {
             return Ok(());
         }
@@ -374,6 +396,11 @@ impl<T: Transport> Session<T> {
                 return Ok(());
             }
         };
+        if now >= dial.resend_at {
+            dial.resend_at = now + RESEND_INTERVAL;
+            dial.percent = None;
+            dial.color = None;
+        }
         let mut errors = Vec::new();
         if dial.percent != Some(percent) {
             let r = self.hub.set_percent(dial.index, percent);
@@ -447,6 +474,7 @@ pub type Connect<T> = Box<dyn FnMut(&str) -> vudial_hw::Result<(Hub<T>, String)>
 /// Owns the current [`Session`], if any, and reconnects when it ends.
 pub struct Daemon<T: Transport> {
     connect: Connect<T>,
+    faces: Faces,
     config: Config,
     session: Option<Session<T>>,
     next_connect: Instant,
@@ -461,9 +489,10 @@ pub struct Daemon<T: Transport> {
 
 impl<T: Transport> Daemon<T> {
     /// No connection is attempted until the first [`Daemon::tick`].
-    pub fn new(config: Config, connect: Connect<T>, now: Instant) -> Self {
+    pub fn new(config: Config, connect: Connect<T>, faces: FaceCache, now: Instant) -> Self {
         Daemon {
             connect,
+            faces: Rc::new(RefCell::new(faces)),
             config,
             session: None,
             next_connect: now,
@@ -503,7 +532,7 @@ impl<T: Transport> Daemon<T> {
         eprintln!("opened {path}");
         self.path = path.clone();
         self.dirty = true;
-        match Session::start(hub, path, self.config.clone(), now) {
+        match Session::start(hub, path, self.config.clone(), Rc::clone(&self.faces), now) {
             Ok(s) => self.session = Some(s),
             Err(e) => self.lose(e, now),
         }
@@ -705,10 +734,14 @@ mod tests {
     }
 
     fn start(m: MockTransport, c: Config, now: Instant) -> Session<MockTransport> {
-        Session::start(mock_hub(m), "/dev/null".into(), c, now).unwrap()
+        Session::start(mock_hub(m), "/dev/null".into(), c, mem_faces(), now).unwrap()
     }
 
     /// Requests written after discovery (4 requests).
+    fn mem_faces() -> Faces {
+        Rc::new(RefCell::new(FaceCache::in_memory()))
+    }
+
     fn mock_hub(m: MockTransport) -> Hub<MockTransport> {
         Hub::new(m)
             .with_request_gap(Duration::ZERO)
@@ -891,7 +924,7 @@ mod tests {
     fn retries_connection_every_interval() {
         let (connect, calls) = connector(vec![]);
         let now = Instant::now();
-        let mut d = Daemon::new(Config::default(), connect, now);
+        let mut d = Daemon::new(Config::default(), connect, FaceCache::in_memory(), now);
         d.tick(now);
         assert_eq!(calls.get(), 1);
         assert!(!d.connected());
@@ -913,7 +946,7 @@ mod tests {
         ok(&mut second, 2);
         let (connect, calls) = connector(vec![discovery(), second]);
         let now = Instant::now();
-        let mut d = Daemon::new(config(&[(UID0, file_dial(&f))]), connect, now);
+        let mut d = Daemon::new(config(&[(UID0, file_dial(&f))]), connect, FaceCache::in_memory(), now);
 
         d.tick(now); // connect; needle + backlight time out (2)
         assert!(d.connected());
@@ -975,7 +1008,7 @@ mod tests {
         m.reply_line(b"<0B020001CC\r\n").end_reply();
         let (connect, _) = connector(vec![m]);
         let now = Instant::now();
-        let mut d = Daemon::new(Config::default(), connect, now);
+        let mut d = Daemon::new(Config::default(), connect, FaceCache::in_memory(), now);
         d.tick(now);
         d.session.as_mut().unwrap().provision_settle = Duration::ZERO;
 
@@ -994,7 +1027,7 @@ mod tests {
     fn provision_without_hub_fails() {
         let (connect, _) = connector(vec![]);
         let now = Instant::now();
-        let mut d = Daemon::new(Config::default(), connect, now);
+        let mut d = Daemon::new(Config::default(), connect, FaceCache::in_memory(), now);
         d.tick(now);
         d.start_provision(3);
         d.run_provision(now);
@@ -1007,7 +1040,7 @@ mod tests {
         // Discovery, then no replies: the device-map read times out.
         let (connect, _) = connector(vec![discovery()]);
         let now = Instant::now();
-        let mut d = Daemon::new(Config::default(), connect, now);
+        let mut d = Daemon::new(Config::default(), connect, FaceCache::in_memory(), now);
         d.tick(now);
         d.session.as_mut().unwrap().provision_settle = Duration::ZERO;
         d.start_provision(4);
@@ -1016,5 +1049,48 @@ mod tests {
         assert_eq!(p.state, ProvisionState::Failed);
         assert!(p.error.contains("timed out"));
         assert!(!d.connected());
+    }
+
+    #[test]
+    fn resends_unchanged_values_after_interval() {
+        let t = TempDir::new("resend");
+        let f = t.0.join("v");
+        std::fs::write(&f, "30").unwrap();
+        let mut m = discovery();
+        ok(&mut m, 2);
+        m.reply_line(b"<070300020101\r\n").end_reply(); // bus probe, due too
+        ok(&mut m, 2);
+        let now = Instant::now();
+        let mut d = start(m, config(&[(UID0, file_dial(&f))]), now);
+        d.tick(now).unwrap();
+        d.tick(now + Duration::from_secs(1)).unwrap();
+        assert_eq!(sent(&d).len(), 2, "unchanged: nothing sent");
+        d.tick(now + RESEND_INTERVAL).unwrap();
+        let s = sent(&d);
+        assert_eq!(s[3..], [needle(0, 30), light(0, 0)]);
+        assert_eq!(d.status(0).dials[0].error, "");
+    }
+
+    #[test]
+    fn unchanged_face_is_not_redrawn() {
+        let mut c = DialConfig::new(Source::Cpu {});
+        c.face = Some(vudial_core::config::Face::Generated { label: "CPU".into(), unit: "%".into() });
+        let img = face::render(c.face.as_ref().unwrap(), &c.range).unwrap();
+        let h = faces::hash(&eink::pack(&img).unwrap());
+        let faces = mem_faces();
+        faces.borrow_mut().set(UID0, h.clone());
+        let now = Instant::now();
+        let s = Session::start(mock_hub(discovery()), "/dev/null".into(), config(&[(UID0, c.clone())]), Rc::clone(&faces), now)
+            .unwrap();
+        assert!(sent(&s).is_empty(), "no upload");
+
+        // A different face is drawn and recorded.
+        let mut m = discovery();
+        ok(&mut m, 7); // clear, goto, 4 chunks, show
+        c.face = Some(vudial_core::config::Face::Generated { label: "LOAD".into(), unit: "%".into() });
+        let hub = mock_hub(m).with_chunk_delay(Duration::ZERO).with_eink_settle(Duration::ZERO);
+        let s = Session::start(hub, "/dev/null".into(), config(&[(UID0, c)]), Rc::clone(&faces), now).unwrap();
+        assert_eq!(sent(&s).len(), 7);
+        assert!(!faces.borrow().shows(UID0, &h));
     }
 }

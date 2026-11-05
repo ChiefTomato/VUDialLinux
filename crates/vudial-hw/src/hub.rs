@@ -28,6 +28,11 @@ pub fn gap_free(cmd: Command) -> bool {
 pub const PROVISION_SETTLE: Duration = Duration::from_secs(1);
 /// Rescan retries per provisioning round.
 pub const PROVISION_RESCAN_RETRIES: usize = 3;
+/// Hold-back after SHOW_IMG: further requests to that dial wait this long.
+/// A needle and backlight command sent right after SHOW_IMG were both
+/// acknowledged OK by the hub but not executed by the dial; after 0.5 s they
+/// were (2026-11-05, dial 3). This doubles 0.5 s.
+pub const DEFAULT_EINK_SETTLE: Duration = Duration::from_secs(1);
 /// Pause after each image chunk, as in the reference.
 pub const DEFAULT_CHUNK_DELAY: Duration = Duration::from_millis(200);
 /// Image bytes per IMG_DATA request. The reference sends 1000 plus the dial
@@ -92,6 +97,20 @@ pub struct Hub<T: Transport> {
     request_gap: Duration,
     /// End and command of the previous request, for `request_gap`.
     last_request: Option<(Instant, Command)>,
+    eink_settle: Duration,
+    /// Dials refreshing their e-ink, and until when.
+    busy: Vec<(u8, Instant)>,
+}
+
+/// Dial indices a request addresses; empty for bus-wide commands.
+fn dial_targets(cmd: Command, data: &[u8]) -> Vec<u8> {
+    use Command::*;
+    match cmd {
+        RescanBus | ProvisionDevice | GetDevicesMap | DialPower | ResetAllDevices | RxBufferSize
+        | ResetCfg | SetDialRawMultiple => Vec::new(),
+        SetDialPercMultiple => data.iter().step_by(2).copied().collect(),
+        _ => data.first().copied().into_iter().collect(),
+    }
 }
 
 impl<T: Transport> Hub<T> {
@@ -102,6 +121,8 @@ impl<T: Transport> Hub<T> {
             chunk_delay: DEFAULT_CHUNK_DELAY,
             request_gap: DEFAULT_REQUEST_GAP,
             last_request: None,
+            eink_settle: DEFAULT_EINK_SETTLE,
+            busy: Vec::new(),
         }
     }
 
@@ -112,6 +133,11 @@ impl<T: Transport> Hub<T> {
 
     pub fn with_chunk_delay(mut self, delay: Duration) -> Self {
         self.chunk_delay = delay;
+        self
+    }
+
+    pub fn with_eink_settle(mut self, settle: Duration) -> Self {
+        self.eink_settle = settle;
         self
     }
 
@@ -134,6 +160,18 @@ impl<T: Transport> Hub<T> {
             && let Some(wait) = self.request_gap.checked_sub(end.elapsed())
         {
             std::thread::sleep(wait);
+        }
+        let now = Instant::now();
+        self.busy.retain(|(_, until)| *until > now);
+        let targets = dial_targets(cmd, &data);
+        if let Some(until) = self
+            .busy
+            .iter()
+            .filter(|(i, _)| targets.contains(i))
+            .map(|(_, until)| *until)
+            .max()
+        {
+            std::thread::sleep(until - now);
         }
         let r = transact(&mut self.transport, &Frame::new(cmd, data_type, data), self.timeout);
         self.last_request = Some((Instant::now(), cmd));
@@ -371,8 +409,13 @@ impl<T: Transport> Hub<T> {
     }
 
     /// Refresh the panel from the buffer.
+    /// Show the uploaded image. The dial then refreshes its e-ink; requests
+    /// to it are held back for the e-ink settle time (also after an error
+    /// reply, since the command may still have been executed).
     pub fn display_show(&mut self, index: u8) -> Result<()> {
-        self.request(Command::DisplayShowImg, DataType::SingleValue, vec![index])?;
+        let r = self.request(Command::DisplayShowImg, DataType::SingleValue, vec![index]);
+        self.busy.push((index, Instant::now() + self.eink_settle));
+        r?;
         Ok(())
     }
 
@@ -747,6 +790,34 @@ mod tests {
             data.extend_from_slice(&f.data[1..]);
         }
         assert_eq!(data, packed);
+    }
+
+    #[test]
+    fn requests_to_refreshing_dial_are_held_back() {
+        let settle = Duration::from_millis(80);
+        let mut h = ok_hub(4).with_eink_settle(settle);
+        h.display_show(1).unwrap();
+        let t = Instant::now();
+        h.set_percent(2, 10).unwrap();
+        h.set_percent_multiple(&[(0, 1), (3, 2)]).unwrap();
+        assert!(t.elapsed() < settle, "other dials are not held back");
+        h.set_backlight(1, Rgbw::OFF).unwrap();
+        assert!(t.elapsed() >= settle * 3 / 4, "the refreshing dial is held back");
+        let t = Instant::now();
+        let mut h = ok_hub(2).with_eink_settle(settle);
+        h.display_show(0).unwrap();
+        h.set_percent_multiple(&[(1, 1), (0, 2)]).unwrap();
+        assert!(t.elapsed() >= settle * 3 / 4, "multi-dial request including it waits");
+    }
+
+    #[test]
+    fn bus_commands_are_not_held_back() {
+        let settle = Duration::from_millis(80);
+        let mut h = ok_hub(2).with_eink_settle(settle);
+        h.display_show(0).unwrap();
+        let t = Instant::now();
+        h.rescan_bus().unwrap();
+        assert!(t.elapsed() < settle);
     }
 
     #[test]

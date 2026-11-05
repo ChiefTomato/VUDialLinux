@@ -12,6 +12,7 @@ pub const APP_DIR: &str = "vudial";
 pub const CONFIG_FILE: &str = "config.toml";
 pub const STATUS_FILE: &str = "status";
 pub const PROVISION_FILE: &str = "provision";
+pub const FACES_FILE: &str = "faces";
 
 /// `$XDG_CONFIG_HOME/vudial/config.toml`, falling back to
 /// `$HOME/.config/vudial/config.toml`.
@@ -22,6 +23,22 @@ pub fn config_path() -> Result<PathBuf> {
 /// `$XDG_RUNTIME_DIR/vudial/status`. There is no fallback.
 pub fn status_path() -> Result<PathBuf> {
     status_path_from(|k| std::env::var_os(k))
+}
+
+/// `$XDG_STATE_HOME/vudial/faces`, falling back to
+/// `$HOME/.local/state/vudial/faces`: what vudiald last drew on each face.
+pub fn faces_path() -> Result<PathBuf> {
+    faces_path_from(|k| std::env::var_os(k))
+}
+
+fn faces_path_from(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    let base = match abs_var(&env, "XDG_STATE_HOME") {
+        Some(p) => p,
+        None => abs_var(&env, "HOME")
+            .ok_or(Error::NoBaseDir("XDG_STATE_HOME or HOME"))?
+            .join(".local/state"),
+    };
+    Ok(base.join(APP_DIR).join(FACES_FILE))
 }
 
 /// `$XDG_RUNTIME_DIR/vudial/provision`, the provisioning request file.
@@ -110,6 +127,15 @@ pub(crate) mod tests {
     fn config_path_prefers_xdg() {
         let p = config_path_from(env(&[("XDG_CONFIG_HOME", "/x/cfg"), ("HOME", "/home/u")])).unwrap();
         assert_eq!(p, PathBuf::from("/x/cfg/vudial/config.toml"));
+    }
+
+    #[test]
+    fn faces_path_prefers_xdg_then_home() {
+        let p = faces_path_from(env(&[("XDG_STATE_HOME", "/s"), ("HOME", "/home/u")])).unwrap();
+        assert_eq!(p, PathBuf::from("/s/vudial/faces"));
+        let p = faces_path_from(env(&[("HOME", "/home/u")])).unwrap();
+        assert_eq!(p, PathBuf::from("/home/u/.local/state/vudial/faces"));
+        assert!(faces_path_from(env(&[])).is_err());
     }
 
     #[test]
