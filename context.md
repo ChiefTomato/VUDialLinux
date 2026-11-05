@@ -167,7 +167,7 @@ Implemented in `crates/vudial-tui/src/{main.rs,app.rs,form.rs,ui.rs}`. Usage: `v
 
 - List: hub line (path, connected; "stale" when the status is older than 15 s), one row per online dial from the status plus configured dials that are offline: bus index, UID, name, source, needle %, raw value with unit, status/error. Status re-read every 1 s.
 - Keys: Enter edit dial (unconfigured dials start as `cpu`), `x` remove dial config (confirm), `s` daemon settings, `p` provision (confirm, writes the request file, footer follows `[provision]` by id), `r` reload config, `q` quit.
-- Editor: fields per dial, source-specific and face-specific fields shown only when relevant; Left/Right cycles choices and suggestions (interfaces from `/sys/class/net`, hwmon sensors, face units). Compound text: colour `r,g,b,w`; thresholds `above=r,g,b,w; ...`; easing `a,b,c,d`; calibration `max,half`.
+- Editor: fields per dial, source-specific and face-specific fields shown only when relevant; Left/Right cycles choices and suggestions (interfaces from `/sys/class/net`, hwmon sensors, face units). Compound text: colour `r,g,b` (3 values, 0–255; the config's `w` is saved as 0, since W has no visible effect); thresholds `above=r,g,b; ...`; easing `a,b,c,d`; calibration `max,half`.
 - Source preview: the editor samples the selected source itself (`vudial_core::source`) every 1 s and shows `Source: <value> <unit> → <percent> % with range a–b · unit <u>, example range a–b`. Units from `source::unit`; example ranges from `source::example_range` (judgement: 0–100 %, 20–90 °C, 0–125M B/s).
 - Save: re-reads the config from disk, applies the change, validates, writes atomically; on error the editor stays open with the message.
 - Status `[[dials]] value` (optional): raw source value written by vudiald.
@@ -224,3 +224,4 @@ All project execution steps are logged here. Once done, they are removed from th
 12. **Packaging**: systemd user unit, udev rule, README install steps for `cargo install`.
 13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions. Re-validate the request gap (see Open questions).
 14. Address open questions.
+15. Expand sources and make their descriptions better

@@ -3,8 +3,9 @@
 //! convert to and from [`DialConfig`] and [`DaemonConfig`].
 //!
 //! Compound values use short text encodings:
-//! - colour: `r,g,b,w` (0–255 each)
-//! - thresholds: `above=r,g,b,w; above=r,g,b,w` (empty = none)
+//! - colour: `r,g,b` (0–255 each). The config's `w` is always saved as 0:
+//!   the W channel has no visible effect on the dials (2026-11-05).
+//! - thresholds: `above=r,g,b; above=r,g,b` (empty = none)
 //! - easing: `dial_step,dial_period,backlight_step,backlight_period` (empty = unset)
 //! - calibration: `max,half` (empty = unset)
 
@@ -167,7 +168,7 @@ impl Suggestions {
 const SOURCES: &[&str] = &["cpu", "ram", "disk", "net", "temp", "gpu", "file"];
 
 fn fmt_color(c: Color) -> String {
-    format!("{},{},{},{}", c.r, c.g, c.b, c.w)
+    format!("{},{},{}", c.r, c.g, c.b)
 }
 
 fn fmt_list<T: ToString>(v: &[T]) -> String {
@@ -236,8 +237,8 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
         Field::text("path", "File path", path, "Absolute path of a file or FIFO holding a number.").when("source", &["file"]),
         Field::text("min", "Range min", cfg.range.min.to_string(), "Source value shown at 0 %, in the source's unit (see Source line)."),
         Field::text("max", "Range max", cfg.range.max.to_string(), "Source value shown at 100 %, in the source's unit (see Source line)."),
-        Field::text("backlight", "Backlight", fmt_color(cfg.backlight), "r,g,b,w (0-255 each)."),
-        Field::text("thresholds", "Thresholds", thresholds, "above=r,g,b,w; ... ascending; colour used when value > above."),
+        Field::text("backlight", "Backlight", fmt_color(cfg.backlight), "r,g,b (0-255 each). White = equal r,g,b; higher = brighter."),
+        Field::text("thresholds", "Thresholds", thresholds, "above=r,g,b; ... ascending; colour used when value > above."),
         Field::choice("face", "Face", face, &["none", "generated", "image"], "Left/Right: e-ink face."),
         Field::text("label", "Face label", label, "Text at the top of the generated face.").when("face", &["generated"]),
         Field::text("unit", "Face unit", unit, "Unit at the bottom of the generated face; Left/Right: common units.")
@@ -262,8 +263,8 @@ fn parse_nums<T: std::str::FromStr>(field: &str, s: &str, n: usize) -> Result<Ve
 }
 
 fn parse_color(field: &str, s: &str) -> Result<Color, String> {
-    let v: Vec<u8> = parse_nums(field, s, 4)?;
-    Ok(Color { r: v[0], g: v[1], b: v[2], w: v[3] })
+    let v: Vec<u8> = parse_nums(field, s, 3)?;
+    Ok(Color { r: v[0], g: v[1], b: v[2], w: 0 })
 }
 
 fn non_empty(field: &str, s: &str) -> Result<String, String> {
@@ -321,7 +322,7 @@ pub fn to_dial(form: &Form) -> Result<DialConfig, String> {
         .map(|t| {
             let (above, color) = t
                 .split_once('=')
-                .ok_or_else(|| format!("Thresholds: expected above=r,g,b,w in {t:?}"))?;
+                .ok_or_else(|| format!("Thresholds: expected above=r,g,b in {t:?}"))?;
             Ok(Threshold { above: parse("Thresholds", above)?, color: parse_color("Thresholds", color)? })
         })
         .collect::<Result<_, String>>()?;
@@ -405,7 +406,7 @@ mod tests {
         c.name = "CPU".into();
         c.interval_ms = 750;
         c.range = Range { min: -10.5, max: 90.0 };
-        c.backlight = Color { r: 1, g: 2, b: 3, w: 4 };
+        c.backlight = Color { r: 1, g: 2, b: 3, w: 0 };
         c.thresholds = vec![
             Threshold { above: 60.0, color: Color { r: 255, g: 160, b: 0, w: 0 } },
             Threshold { above: 80.5, color: Color { r: 255, g: 0, b: 0, w: 0 } },
@@ -416,6 +417,17 @@ mod tests {
         round_trip(c.clone());
         c.face = Some(Face::Image { path: "/img.png".into() });
         round_trip(c);
+    }
+
+    #[test]
+    fn existing_w_is_shown_without_and_saved_as_zero() {
+        let mut c = DialConfig::new(Source::Cpu {});
+        c.backlight = Color { r: 50, g: 50, b: 50, w: 50 };
+        c.thresholds = vec![Threshold { above: 1.0, color: Color { r: 9, g: 0, b: 0, w: 9 } }];
+        let f = dial_form(&c, &Suggestions::default());
+        assert_eq!((f.get("backlight"), f.get("thresholds")), ("50,50,50", "1=9,0,0"));
+        let d = to_dial(&f).unwrap();
+        assert_eq!((d.backlight.w, d.thresholds[0].color.w), (0, 0));
     }
 
     #[test]
@@ -467,10 +479,16 @@ mod tests {
     #[test]
     fn syntax_errors_name_the_field() {
         let mut f = dial_form(&DialConfig::new(Source::Cpu {}), &Suggestions::default());
-        f.set("backlight", "1,2,3");
+        f.set("backlight", "1,2");
         assert!(to_dial(&f).unwrap_err().starts_with("Backlight"));
-        f.set("backlight", "0,0,0,0");
-        f.set("thresholds", "50:1,2,3,4");
+        f.set("backlight", "1,2,3,4");
+        assert!(to_dial(&f).unwrap_err().starts_with("Backlight"), "w is not accepted");
+        f.set("backlight", "1,2,256");
+        assert!(to_dial(&f).unwrap_err().starts_with("Backlight"), "0-255 only");
+        f.set("backlight", "0,0,0");
+        f.set("thresholds", "50=1,2,3,4");
+        assert!(to_dial(&f).unwrap_err().starts_with("Thresholds"));
+        f.set("thresholds", "50:1,2,3");
         assert!(to_dial(&f).unwrap_err().starts_with("Thresholds"));
         f.set("thresholds", "");
         f.set("interval_ms", "fast");
