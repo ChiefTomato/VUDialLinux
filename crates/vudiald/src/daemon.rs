@@ -1,0 +1,589 @@
+//! Dial scheduling and hub traffic. All requests go through one [`Hub`].
+//!
+//! The daemon never provisions dials. A hub I/O error is returned to the
+//! caller as fatal; command timeouts and error statuses are recorded on the
+//! dial and retried on its next interval.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use vudial_core::config::{Color, DialConfig};
+use vudial_core::source::{self, Sampler};
+use vudial_core::status::{DialStatus, HubStatus};
+use vudial_core::{Config, Status, face};
+use vudial_hw::{EasingConfig, Error as HwError, Hub, Rgbw, Transport, eink};
+
+/// A hub error that ends the daemon: the port is unusable.
+#[derive(Debug)]
+pub struct Fatal(pub HwError);
+
+impl std::fmt::Display for Fatal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "hub: {}", self.0)
+    }
+}
+
+impl std::error::Error for Fatal {}
+
+pub type Result<T> = std::result::Result<T, Fatal>;
+
+/// Split a hub result into fatal (I/O) and per-dial errors.
+fn split<V>(r: vudial_hw::Result<V>) -> Result<std::result::Result<V, String>> {
+    match r {
+        Err(e @ HwError::Io(_)) => Err(Fatal(e)),
+        Err(e) => Ok(Err(e.to_string())),
+        Ok(v) => Ok(Ok(v)),
+    }
+}
+
+fn rgbw(c: Color) -> Rgbw {
+    Rgbw::new(c.r, c.g, c.b, c.w)
+}
+
+/// Backlight for `value`: the highest threshold whose `above` is exceeded,
+/// else the base backlight.
+pub fn backlight_for(cfg: &DialConfig, value: f64) -> Rgbw {
+    rgbw(
+        cfg.thresholds
+            .iter()
+            .rev()
+            .find(|t| value > t.above)
+            .map_or(cfg.backlight, |t| t.color),
+    )
+}
+
+/// A configured dial that is online.
+struct Dial {
+    index: u8,
+    cfg: DialConfig,
+    interval: Duration,
+    sampler: Option<Box<dyn Sampler>>,
+    next_due: Instant,
+    /// Last values the hub accepted; writes are skipped while unchanged.
+    percent: Option<u8>,
+    color: Option<Rgbw>,
+    error: String,
+}
+
+pub struct Daemon<T: Transport> {
+    hub: Hub<T>,
+    hub_path: String,
+    config: Config,
+    /// Online dials as (bus index, UID), in bus order.
+    bus: Vec<(u8, String)>,
+    /// Configured online dials by UID.
+    dials: BTreeMap<String, Dial>,
+    dirty: bool,
+}
+
+impl<T: Transport> Daemon<T> {
+    /// Discover the dials on the bus and apply `config`.
+    pub fn start(hub: Hub<T>, hub_path: String, config: Config, now: Instant) -> Result<Self> {
+        let mut d = Daemon {
+            hub,
+            hub_path,
+            config: Config::default(),
+            bus: Vec::new(),
+            dials: BTreeMap::new(),
+            dirty: true,
+        };
+        d.discover()?;
+        d.apply_config(config, now)?;
+        Ok(d)
+    }
+
+    fn discover(&mut self) -> Result<()> {
+        // The first command after opening the port has timed out
+        // intermittently on hardware; retry it once.
+        if let Err(HwError::Timeout) = self.hub.rescan_bus() {
+            eprintln!("rescan timed out, retrying");
+            self.hub.rescan_bus().map_err(Fatal)?;
+        }
+        let online = self.hub.online_dials().map_err(Fatal)?;
+        self.bus.clear();
+        for index in online {
+            let uid = self.hub.device_uid(index).map_err(Fatal)?;
+            eprintln!("dial {index}: {uid}");
+            self.bus.push((index, uid));
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Replace the running config. Unchanged dials keep their state;
+    /// changed dials are reinitialised; dials removed from the config are
+    /// set to zero with the backlight off.
+    pub fn apply_config(&mut self, config: Config, now: Instant) -> Result<()> {
+        let min = config.daemon.min_interval_ms;
+        let mut old = std::mem::take(&mut self.dials);
+        for (index, uid) in self.bus.clone() {
+            let prev = old.remove(&uid);
+            let Some(cfg) = config.dials.get(&uid) else {
+                if prev.is_some() {
+                    eprintln!("dial {index} ({uid}): removed from config");
+                    self.park(index)?;
+                }
+                continue;
+            };
+            if let Some(p) = prev.as_ref()
+                && p.cfg == *cfg
+                && self.config.daemon.min_interval_ms == min
+            {
+                self.dials.insert(uid, prev.unwrap());
+                continue;
+            }
+            let dial = self.init_dial(index, &uid, cfg, prev, min, now)?;
+            self.dials.insert(uid, dial);
+        }
+        for uid in config.dials.keys() {
+            if !self.bus.iter().any(|(_, u)| u == uid) {
+                eprintln!("dial {uid}: configured but not on the bus");
+            }
+        }
+        self.config = config;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn init_dial(
+        &mut self,
+        index: u8,
+        uid: &str,
+        cfg: &DialConfig,
+        prev: Option<Dial>,
+        min_interval_ms: u64,
+        now: Instant,
+    ) -> Result<Dial> {
+        eprintln!("dial {index} ({uid}): applying config");
+        let prev_cfg = prev.as_ref().map(|p| &p.cfg);
+        let mut errors = Vec::new();
+
+        if let Some(e) = cfg.easing
+            && prev_cfg.and_then(|p| p.easing) != Some(e)
+        {
+            let c = EasingConfig {
+                dial_step: e.dial_step,
+                dial_period: e.dial_period,
+                backlight_step: e.backlight_step,
+                backlight_period: e.backlight_period,
+            };
+            if let Err(e) = split(self.hub.set_easing_config(index, c))? {
+                errors.push(format!("easing: {e}"));
+            }
+        }
+        if let Some(c) = cfg.calibration
+            && prev_cfg.and_then(|p| p.calibration) != Some(c)
+        {
+            let r = self.hub.calibrate_max(index, c.max);
+            let r = r.and_then(|()| self.hub.calibrate_half(index, c.half));
+            if let Err(e) = split(r)? {
+                errors.push(format!("calibration: {e}"));
+            }
+        }
+        let face_changed = prev_cfg.is_none_or(|p| p.face != cfg.face || p.range != cfg.range);
+        if let Some(f) = &cfg.face
+            && face_changed
+        {
+            match face::render(f, &cfg.range) {
+                Err(e) => errors.push(format!("face: {e}")),
+                Ok(img) => match eink::pack(&img) {
+                    Err(e) => errors.push(format!("face: {e}")),
+                    Ok(packed) => {
+                        if let Err(e) = split(self.hub.upload_image(index, &packed))? {
+                            errors.push(format!("face: {e}"));
+                        }
+                    }
+                },
+            }
+        }
+
+        let (percent, color, sampler) = match prev {
+            // Keep the sampler when the source is unchanged, so rate
+            // sources (cpu, net) do not restart.
+            Some(p) if p.cfg.source == cfg.source => (p.percent, p.color, p.sampler),
+            Some(p) => (p.percent, p.color, None),
+            None => (None, None, None),
+        };
+        let mut dial = Dial {
+            index,
+            cfg: cfg.clone(),
+            interval: Duration::from_millis(cfg.interval_ms.max(min_interval_ms)),
+            sampler,
+            next_due: now,
+            percent,
+            color,
+            error: errors.join("; "),
+        };
+        if dial.sampler.is_none() {
+            open_sampler(&mut dial);
+        }
+        for e in &errors {
+            eprintln!("dial {index} ({uid}): {e}");
+        }
+        Ok(dial)
+    }
+
+    /// Needle to 0 and backlight off.
+    fn park(&mut self, index: u8) -> Result<()> {
+        if let Err(e) = split(self.hub.set_percent(index, 0))? {
+            eprintln!("dial {index}: zero needle: {e}");
+        }
+        if let Err(e) = split(self.hub.set_backlight(index, Rgbw::OFF))? {
+            eprintln!("dial {index}: backlight off: {e}");
+        }
+        Ok(())
+    }
+
+    /// Update every dial that is due at `now`.
+    pub fn tick(&mut self, now: Instant) -> Result<()> {
+        let uids: Vec<String> = self
+            .dials
+            .iter()
+            .filter(|(_, d)| d.next_due <= now)
+            .map(|(u, _)| u.clone())
+            .collect();
+        for uid in uids {
+            let mut dial = self.dials.remove(&uid).expect("listed above");
+            let r = self.update(&mut dial);
+            dial.next_due += dial.interval;
+            if dial.next_due <= now {
+                dial.next_due = now + dial.interval;
+            }
+            self.dials.insert(uid, dial);
+            r?;
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, dial: &mut Dial) -> Result<()> {
+        let before = (dial.percent, dial.color, dial.error.clone());
+        let r = self.update_inner(dial);
+        if before != (dial.percent, dial.color, dial.error.clone()) {
+            self.dirty = true;
+        }
+        r
+    }
+
+    fn update_inner(&mut self, dial: &mut Dial) -> Result<()> {
+        if dial.sampler.is_none() && !open_sampler(dial) {
+            return Ok(());
+        }
+        let sampler = dial.sampler.as_mut().expect("opened above");
+        let value = match sampler.sample() {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                dial.error = format!("source: {e}");
+                return Ok(());
+            }
+        };
+        let percent = match source::percent(value, &dial.cfg.range) {
+            Ok(p) => p,
+            Err(e) => {
+                dial.error = format!("source: {e}");
+                return Ok(());
+            }
+        };
+        let mut errors = Vec::new();
+        if dial.percent != Some(percent) {
+            match split(self.hub.set_percent(dial.index, percent))? {
+                Ok(()) => dial.percent = Some(percent),
+                Err(e) => errors.push(format!("needle: {e}")),
+            }
+        }
+        let color = backlight_for(&dial.cfg, value);
+        if dial.color != Some(color) {
+            match split(self.hub.set_backlight(dial.index, color))? {
+                Ok(()) => dial.color = Some(color),
+                Err(e) => errors.push(format!("backlight: {e}")),
+            }
+        }
+        dial.error = errors.join("; ");
+        Ok(())
+    }
+
+    /// Earliest time a dial is due, if any dial is configured.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.dials.values().map(|d| d.next_due).min()
+    }
+
+    /// True once after the status changed.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn status(&self, updated: u64) -> Status {
+        Status {
+            updated,
+            hub: HubStatus { path: self.hub_path.clone(), connected: true },
+            dials: self
+                .bus
+                .iter()
+                .map(|(index, uid)| {
+                    let d = self.dials.get(uid);
+                    DialStatus {
+                        index: *index,
+                        uid: uid.clone(),
+                        name: d.map(|d| d.cfg.name.clone()).unwrap_or_default(),
+                        percent: d.and_then(|d| d.percent).unwrap_or(0),
+                        error: d.map(|d| d.error.clone()).unwrap_or_default(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Park every online dial. Errors other than I/O are logged.
+    pub fn shutdown(&mut self) -> Result<()> {
+        for (index, _) in self.bus.clone() {
+            self.park(index)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn hub(&self) -> &Hub<T> {
+        &self.hub
+    }
+}
+
+/// Open the dial's sampler; on failure record the error and return false.
+fn open_sampler(dial: &mut Dial) -> bool {
+    match source::open(&dial.cfg.source) {
+        Ok(s) => {
+            dial.sampler = Some(s);
+            true
+        }
+        Err(e) => {
+            dial.error = format!("source: {e}");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use vudial_core::config::{Range, Threshold};
+    use vudial_core::config::Source;
+    use vudial_hw::mock::MockTransport;
+    use vudial_hw::{Command, DataType, Frame, Status as HwStatus};
+
+    fn frame(cmd: Command, dt: DataType, data: &[u8]) -> String {
+        let f = Frame::new(cmd, dt, data.to_vec()).encode().unwrap();
+        String::from_utf8(f).unwrap().trim_end().to_string()
+    }
+
+    fn needle(i: u8, p: u8) -> String {
+        frame(Command::SetDialPercSingle, DataType::KeyValue, &[i, p])
+    }
+
+    fn light(i: u8, r: u8) -> String {
+        frame(Command::SetRgbBacklight, DataType::MultipleValue, &[i, r, 0, 0, 0])
+    }
+
+    const UID0: &str = "AA";
+    const UID1: &str = "BB";
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir()
+                .join(format!("vudiald-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Mock answering discovery of two dials (indices 0 and 1).
+    fn discovery() -> MockTransport {
+        let mut m = MockTransport::new();
+        m.reply_status(HwStatus::Ok); // rescan
+        m.reply_line(b"<070300020101\r\n").end_reply(); // map: 0, 1 online
+        m.reply_line(b"<0B020001AA\r\n").end_reply();
+        m.reply_line(b"<0B020001BB\r\n").end_reply();
+        m
+    }
+
+    fn ok(m: &mut MockTransport, n: usize) {
+        for _ in 0..n {
+            m.reply_status(HwStatus::Ok);
+        }
+    }
+
+    fn file_dial(path: &Path) -> DialConfig {
+        let mut c = DialConfig::new(Source::File { path: path.to_path_buf() });
+        c.interval_ms = 1000;
+        c
+    }
+
+    fn config(dials: &[(&str, DialConfig)]) -> Config {
+        let mut c = Config::default();
+        for (uid, d) in dials {
+            c.dials.insert(uid.to_string(), d.clone());
+        }
+        c
+    }
+
+    fn start(m: MockTransport, c: Config, now: Instant) -> Daemon<MockTransport> {
+        let hub = Hub::new(m)
+            .with_request_gap(Duration::ZERO)
+            .with_timeout(Duration::from_millis(10));
+        Daemon::start(hub, "/dev/null".into(), c, now).unwrap()
+    }
+
+    /// Requests written after discovery (4 requests).
+    fn sent(d: &Daemon<MockTransport>) -> Vec<String> {
+        d.hub().transport().written()[4..]
+            .iter()
+            .map(|w| String::from_utf8_lossy(w).trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn backlight_threshold_selection() {
+        let mut c = DialConfig::new(Source::Cpu {});
+        c.backlight = Color { r: 1, g: 0, b: 0, w: 0 };
+        c.thresholds = vec![
+            Threshold { above: 60.0, color: Color { r: 0, g: 2, b: 0, w: 0 } },
+            Threshold { above: 80.0, color: Color { r: 0, g: 0, b: 3, w: 0 } },
+        ];
+        assert_eq!(backlight_for(&c, 10.0), Rgbw::new(1, 0, 0, 0));
+        assert_eq!(backlight_for(&c, 60.0), Rgbw::new(1, 0, 0, 0));
+        assert_eq!(backlight_for(&c, 60.5), Rgbw::new(0, 2, 0, 0));
+        assert_eq!(backlight_for(&c, 99.0), Rgbw::new(0, 0, 3, 0));
+    }
+
+    #[test]
+    fn writes_only_on_change() {
+        let t = TempDir::new("change");
+        let f = t.0.join("v");
+        std::fs::write(&f, "50\n").unwrap();
+        let mut m = discovery();
+        ok(&mut m, 4);
+        let now = Instant::now();
+        let mut d = start(m, config(&[(UID0, file_dial(&f))]), now);
+
+        d.tick(now).unwrap();
+        // Same value at the next interval: nothing sent.
+        d.tick(now + Duration::from_secs(1)).unwrap();
+        std::fs::write(&f, "75\n").unwrap();
+        d.tick(now + Duration::from_secs(2)).unwrap();
+        assert_eq!(sent(&d), [needle(0, 50), light(0, 0), needle(0, 75)]);
+        let s = d.status(0);
+        assert_eq!(s.dials.len(), 2);
+        assert_eq!((s.dials[0].uid.as_str(), s.dials[0].percent), (UID0, 75));
+        assert_eq!((s.dials[1].uid.as_str(), s.dials[1].percent), (UID1, 0));
+    }
+
+    #[test]
+    fn not_due_before_interval() {
+        let t = TempDir::new("due");
+        let f = t.0.join("v");
+        std::fs::write(&f, "10").unwrap();
+        let mut m = discovery();
+        ok(&mut m, 2);
+        let now = Instant::now();
+        let mut d = start(m, config(&[(UID0, file_dial(&f))]), now);
+        d.tick(now).unwrap();
+        std::fs::write(&f, "20").unwrap();
+        d.tick(now + Duration::from_millis(999)).unwrap();
+        assert_eq!(sent(&d).len(), 2);
+        assert_eq!(d.next_due(), Some(now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn failed_write_is_retried_and_reported() {
+        let t = TempDir::new("retry");
+        let f = t.0.join("v");
+        std::fs::write(&f, "10").unwrap();
+        let mut m = discovery();
+        m.reply_timeout(); // needle
+        m.reply_status(HwStatus::Ok); // backlight
+        m.reply_status(HwStatus::Ok); // needle retry
+        let now = Instant::now();
+        let mut d = start(m, config(&[(UID0, file_dial(&f))]), now);
+        d.tick(now).unwrap();
+        assert!(d.take_dirty());
+        assert!(d.status(0).dials[0].error.starts_with("needle:"));
+        d.tick(now + Duration::from_secs(1)).unwrap();
+        assert_eq!(sent(&d).len(), 3);
+        assert_eq!(d.status(0).dials[0].error, "");
+        assert_eq!(d.status(0).dials[0].percent, 10);
+    }
+
+    #[test]
+    fn source_error_is_reported() {
+        let mut c = DialConfig::new(Source::File { path: "/nonexistent/vudial".into() });
+        c.range = Range { min: 0.0, max: 100.0 };
+        let now = Instant::now();
+        let mut d = start(discovery(), config(&[(UID0, c)]), now);
+        d.tick(now).unwrap();
+        assert!(d.status(0).dials[0].error.starts_with("source:"));
+        assert!(sent(&d).is_empty());
+    }
+
+    #[test]
+    fn reload_keeps_unchanged_and_parks_removed() {
+        let t = TempDir::new("reload");
+        let f = t.0.join("v");
+        std::fs::write(&f, "30").unwrap();
+        let mut m = discovery();
+        ok(&mut m, 4 + 2);
+        let now = Instant::now();
+        let c = config(&[(UID0, file_dial(&f)), (UID1, file_dial(&f))]);
+        let mut d = start(m, c.clone(), now);
+        d.tick(now).unwrap();
+        assert_eq!(sent(&d).len(), 4);
+
+        // Same config: no traffic, schedule kept.
+        d.apply_config(c, now).unwrap();
+        d.tick(now).unwrap();
+        assert_eq!(sent(&d).len(), 4);
+
+        // Dial 1 removed: parked.
+        d.apply_config(config(&[(UID0, file_dial(&f))]), now).unwrap();
+        assert_eq!(&sent(&d)[4..], [needle(1, 0), light(1, 0)]);
+        assert_eq!(d.status(0).dials[1].name, "");
+    }
+
+    #[test]
+    fn changed_backlight_rewrites_color_only() {
+        let t = TempDir::new("color");
+        let f = t.0.join("v");
+        std::fs::write(&f, "30").unwrap();
+        let mut m = discovery();
+        ok(&mut m, 3);
+        let now = Instant::now();
+        let mut d = start(m, config(&[(UID0, file_dial(&f))]), now);
+        d.tick(now).unwrap();
+        let mut c = file_dial(&f);
+        c.backlight = Color { r: 9, g: 0, b: 0, w: 0 };
+        d.apply_config(config(&[(UID0, c)]), now).unwrap();
+        d.tick(now).unwrap();
+        assert_eq!(&sent(&d)[2..], [light(0, 9)]);
+    }
+
+    #[test]
+    fn io_error_is_fatal() {
+        assert!(split::<()>(Err(HwError::Io(std::io::ErrorKind::BrokenPipe.into()))).is_err());
+        assert!(matches!(split::<()>(Err(HwError::Timeout)), Ok(Err(_))));
+    }
+
+    #[test]
+    fn shutdown_parks_all_online_dials() {
+        let mut m = discovery();
+        ok(&mut m, 4);
+        let now = Instant::now();
+        let mut d = start(m, Config::default(), now);
+        d.shutdown().unwrap();
+        assert_eq!(sent(&d), [needle(0, 0), light(0, 0), needle(1, 0), light(1, 0)]);
+    }
+}

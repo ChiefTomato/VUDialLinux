@@ -145,6 +145,19 @@ Implemented in `crates/vudial-core/src/face/`. `face::render(&Face, &Range)` ret
 - `face = image{path}`: PNG/JPEG decoded, scaled and cropped to fill 200x144 (Lanczos3), converted to grayscale.
 - Tools: `cargo run -p vudial-core --example face -- [--png OUT] [LABEL [UNIT [MIN MAX]]]` or `--image PATH` (upload to the first online dial, or save a PNG); `cargo run -p vudial-hw --example needle -- PERCENT [INDEX]` (needle only).
 
+## Daemon
+
+Implemented in `crates/vudiald/src/{main.rs,daemon.rs}`. Usage: `vudiald [--config PATH]`.
+
+- Single-threaded loop: sleeps until the next dial is due (max 100 ms, so signals are handled promptly). SIGTERM/SIGINT/SIGHUP set flags (`signal_hook::flag`).
+- Startup: load config (missing file = no dials; invalid = exit 1), open port (`auto` = first 0403:6015 device), rescan (retried once on timeout), read map and UIDs. Never provisions.
+- Per configured online dial: easing, calibration and face are sent when set and changed (face also when `range` changes); then every `max(interval_ms, min_interval_ms)`: sample, map to percent, send 0x03 only if the percent changed and 0x13 only if the colour changed. Colour = highest threshold with `value > above`, else `backlight`. A failed write is retried on the next interval.
+- Errors: hub I/O error = fatal, exit 1 (reconnect is step 10). Timeout or error status = recorded in the dial's `error`, non-fatal. Source open/sample errors are recorded; opening is retried each interval.
+- Reload: config dir watched with `notify` (atomic saves replace the file by rename); access events are ignored, since reading the file raises them. SIGHUP also reloads. Invalid config is logged and the previous one kept. Unchanged dials keep state; dials removed from the config are parked. Samplers are kept when `source` is unchanged. `daemon.port` changes take effect on restart.
+- Status: written on change (at most 1/s) and every 5 s. Lists all online dials; unconfigured ones have an empty name. On exit: `connected = false`, no dials.
+- Shutdown: every online dial (configured or not) set to 0 % and backlight off.
+- Face upload (~1.8 s per dial) happens on every daemon start; the daemon cannot read back what the panel shows.
+
 ## Hardware test log
 
 - 2026-11-02, step 3 probe (`cargo run -p vudial-hw --example probe`): hub at `/dev/serial/by-id/usb-FTDI_FT230X_Basic_UART_DQ0148OI-if00-port0`. 1 dial online (slot 0). UID `240063000750524834313020`, FW `20231218`, HW `KaranovicResearch/Hub_and_Dial_G050`, protocol `v1`, build `0ac0d90c14275b982861b624f5803f88b105f4f2`.
@@ -154,6 +167,7 @@ Implemented in `crates/vudial-core/src/face/`. `face::render(&Face, &Range)` ret
 - 2026-11-04, dial chain: only slot 0 online although 4 dials are chained. Rescan + map read at 0–5 s after rescan unchanged; map bytes only 00/01. Cause: dials 1–3 not provisioned. `--example provision` registered one dial per round (0.2 s settle: [0] → [0,1] → [0,1,2], then rescan timeout; 1 s settle: [0,1,2] → [0,1,2,3], then no change). Rescan takes 32 ms with 1 dial, 0.6 s with 4. UIDs: slot 1 `350025000650564139323920`, slot 2 `870059000650564139323920`, slot 3 `710069000650564139323920`; same build/FW/HW/protocol as dial 0.
 - 2026-11-04, request spacing (raw serial, info requests to dials 1–3, 3 runs, lost = no reply in 1.5 s): UID→BUILD→FW→HW→PROTO with 0 ms gap: 9/45 lost (HW every time); 50/100/250/500 ms gap: 0/45 each; HW→FW→BUILD with 0 ms gap: 7/27 lost (BUILD). With `DEFAULT_REQUEST_GAP` = 100 ms: probe returns HW info for all 4 dials; needle 50 % and 0 % on dials 0–3 OK, 50 % visually confirmed by the operator.
 - 2026-11-05, set-command gap (`cargo run -p vudial-hw --example gap_test -- ROUNDS 0`, 4 dials, 1.5 s timeout, 3 runs: 10, 20, 20 rounds): 0x03 per dial 0/200 lost, 0x13 per dial 0/200 lost, 0x04 for all dials 0/50 lost, interleaved 0x03+0x13 per dial 0/400 lost; average 16 ms per request for every command and dial. Needle and backlight changes visually confirmed by the operator. After limiting the gap (below): `gap_test -- 5 100` again 16 ms/request, 0/85 lost; probe returns info for all 4 dials.
+- 2026-11-05, step 9 (`vudiald --config` with a test config: cpu with thresholds at 500 ms, two file sources, ram, generated face on dial 3): all 4 dials discovered and configured, status file written; file value 20 → 85 reflected in status within 2 s; config edit reloaded only the changed dial; invalid TOML rejected with previous config kept; SIGHUP reload; SIGTERM parked all dials and wrote `connected = false`. First run found a reload loop (inotify access events from reading the config), fixed by ignoring access events. Needle, backlight, face and shutdown state were not visually confirmed by the operator during this run.
 - 2026-11-03, step 7 (`cargo run -p vudial-core --example sources`): all sources opened and sampled 5x at 1 s: cpu, ram, disk `/`, file, net eno1/wlan0 rx/tx, 18 hwmon temperatures (nvme x2, k10temp, asusec, spd5118 x2, amdgpu, mt7921_phy0), AMD Radeon 610M (card0) load/memory/temp, NVIDIA RTX 4090 (NVML) load/memory/temp. `asusec T_Sensor` reads 0 °C (likely no probe attached; unverified).
 
 ## Open questions
@@ -163,14 +177,14 @@ Implemented in `crates/vudial-core/src/face/`. `face::render(&Face, &Range)` ret
 - Whether provisioning persists across hub power cycles.
 - License.
 - Intermittent timeout on the first command after opening the port (seen twice on 2026-11-04, cause unknown, before the request gap existed; possibly the hub still busy). Step 10 should retry before treating the hub as gone.
+- Calibration via config (0x05/0x06) is sent by vudiald when set but untested on hardware; it is persistent on the dial.
 - Step 4 leftovers on hardware: full-chain test and SET_DIAL_PERC_MULTIPLE with more than 1 dial; calibration (0x05/0x06) and DIAL_POWER (0x0A) behaviour, incl. whether a rescan is needed after power-on.
 
 ## Project execution steps
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-9. **vudiald: daemon**: per-dial scheduler, change-only writes, threshold backlight, config watch + SIGHUP reload, status writer, shutdown to zero/off. All hub traffic through one `Hub` (request gap). Never provision automatically.
-10. **vudiald: hot-plug**: hub disconnect detection, reconnect loop, bus rescan, UID re-mapping.
+10. **vudiald: hot-plug**: hub disconnect detection, reconnect loop, bus rescan, UID re-mapping. Currently a hub I/O error exits the daemon (exit 1), and no hub at startup also exits 1.
 11. **vudial-tui**: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config. Provisioning of new dials as an explicit operator action (mechanism TBD: the TUI cannot open the serial port, so it needs a daemon-side trigger without IPC, e.g. a config flag, or a separate CLI command run while the daemon is stopped).
 12. **Packaging**: systemd user unit, udev rule, README install steps for `cargo install`.
 13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions. Re-validate the request gap (see Open questions).
