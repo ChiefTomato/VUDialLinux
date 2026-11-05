@@ -10,10 +10,19 @@ use crate::transport::{Transport, transact};
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_PERCENT: u8 = 100;
 /// Minimum pause between the end of one request and the start of the next.
-/// Without a pause the hub silently drops the third back-to-back request
-/// relayed to a dial; 50 ms was loss-free in testing (2026-11-04), this
-/// doubles it.
+/// Without a pause the hub silently drops the third back-to-back info
+/// request relayed to a dial; 50 ms was loss-free in testing (2026-11-04),
+/// this doubles it. Skipped between two [`gap_free`] commands.
 pub const DEFAULT_REQUEST_GAP: Duration = Duration::from_millis(100);
+
+/// Commands verified loss-free back-to-back with no gap on 4 dials
+/// (2026-11-05, 850 requests). All other commands keep the request gap.
+pub fn gap_free(cmd: Command) -> bool {
+    matches!(
+        cmd,
+        Command::SetDialPercSingle | Command::SetDialPercMultiple | Command::SetRgbBacklight
+    )
+}
 /// Pause after each image chunk, as in the reference.
 pub const DEFAULT_CHUNK_DELAY: Duration = Duration::from_millis(200);
 /// Image bytes per IMG_DATA request. The reference sends 1000 plus the dial
@@ -76,8 +85,8 @@ pub struct Hub<T: Transport> {
     timeout: Duration,
     chunk_delay: Duration,
     request_gap: Duration,
-    /// End of the previous request, for `request_gap`.
-    last_request: Option<Instant>,
+    /// End and command of the previous request, for `request_gap`.
+    last_request: Option<(Instant, Command)>,
 }
 
 impl<T: Transport> Hub<T> {
@@ -115,14 +124,14 @@ impl<T: Transport> Hub<T> {
     }
 
     fn request(&mut self, cmd: Command, data_type: DataType, data: Vec<u8>) -> Result<Frame> {
-        if let Some(wait) = self
-            .last_request
-            .and_then(|t| self.request_gap.checked_sub(t.elapsed()))
+        if let Some((end, prev)) = self.last_request
+            && !(gap_free(prev) && gap_free(cmd))
+            && let Some(wait) = self.request_gap.checked_sub(end.elapsed())
         {
             std::thread::sleep(wait);
         }
         let r = transact(&mut self.transport, &Frame::new(cmd, data_type, data), self.timeout);
-        self.last_request = Some(Instant::now());
+        self.last_request = Some((Instant::now(), cmd));
         r
     }
 
@@ -382,6 +391,38 @@ mod tests {
         assert!(h.rescan_bus().is_err());
         h.rescan_bus().unwrap();
         assert!(start.elapsed() >= gap);
+    }
+
+    #[test]
+    fn request_gap_skipped_between_gap_free_commands() {
+        let gap = Duration::from_millis(200);
+        let mut m = MockTransport::new();
+        for _ in 0..3 {
+            m.reply_status(Status::Ok);
+        }
+        let mut h = hub(m).with_request_gap(gap);
+        let start = Instant::now();
+        h.set_percent(0, 10).unwrap();
+        h.set_backlight(1, Rgbw::OFF).unwrap();
+        h.set_percent_multiple(&[(0, 1), (1, 2)]).unwrap();
+        assert!(start.elapsed() < gap);
+    }
+
+    #[test]
+    fn request_gap_kept_between_set_and_other_commands() {
+        let gap = Duration::from_millis(40);
+        let mut m = MockTransport::new();
+        m.reply_status(Status::Ok);
+        m.reply_status(Status::Ok);
+        m.reply_status(Status::Ok);
+        let mut h = hub(m).with_request_gap(gap);
+        let start = Instant::now();
+        h.set_percent(0, 10).unwrap();
+        h.rescan_bus().unwrap();
+        assert!(start.elapsed() >= gap, "set -> other must wait");
+        let mid = Instant::now();
+        h.set_percent(0, 20).unwrap();
+        assert!(mid.elapsed() >= gap, "other -> set must wait");
     }
 
     #[test]
