@@ -17,6 +17,52 @@ pub struct Status {
     pub hub: HubStatus,
     #[serde(default)]
     pub dials: Vec<DialStatus>,
+    /// Result of the latest provisioning request, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provision: Option<ProvisionStatus>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionStatus {
+    /// Id from the request file.
+    pub id: u64,
+    pub state: ProvisionState,
+    /// UIDs of dials that came online during the run.
+    #[serde(default)]
+    pub added: Vec<String>,
+    /// Failure reason, empty unless `state` is `failed`.
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProvisionState {
+    #[default]
+    Running,
+    Done,
+    Failed,
+}
+
+/// Provisioning request, written by the TUI to
+/// [`crate::fs::provision_request_path`] and consumed by vudiald.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionRequest {
+    pub id: u64,
+}
+
+impl ProvisionRequest {
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(toml::from_str(s)?)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::parse(&std::fs::read_to_string(path)?)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_atomic(path, toml::to_string(self)?.as_bytes())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +132,12 @@ mod tests {
                     error: "hub returned status DeviceOffline".into(),
                 },
             ],
+            provision: Some(ProvisionStatus {
+                id: 7,
+                state: ProvisionState::Done,
+                added: vec!["AB01".into()],
+                error: String::new(),
+            }),
         }
     }
 
@@ -109,6 +161,25 @@ error = ""
         assert_eq!(s.hub.path, "/dev/ttyUSB0");
         assert_eq!(s.dials.len(), 1);
         assert_eq!(s.dials[0].percent, 42);
+    }
+
+    #[test]
+    fn provision_section_parses_and_is_optional() {
+        let s = Status::parse("updated = 1\n[provision]\nid = 5\nstate = \"failed\"\nerror = \"hub not connected\"").unwrap();
+        let p = s.provision.unwrap();
+        assert_eq!((p.id, p.state, p.error.as_str()), (5, ProvisionState::Failed, "hub not connected"));
+        assert!(p.added.is_empty());
+        assert!(!Status::default().to_toml().unwrap().contains("provision"));
+    }
+
+    #[test]
+    fn provision_request_round_trip() {
+        let dir = crate::fs::tests::temp_dir("provision-request");
+        let path = dir.join("provision");
+        ProvisionRequest { id: 1_793_901_655_123 }.save(&path).unwrap();
+        assert_eq!(ProvisionRequest::load(&path).unwrap().id, 1_793_901_655_123);
+        assert!(ProvisionRequest::parse("id = \"x\"").is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

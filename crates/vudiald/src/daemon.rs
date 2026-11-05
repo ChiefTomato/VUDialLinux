@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use vudial_core::config::{Color, DialConfig};
 use vudial_core::source::{self, Sampler};
-use vudial_core::status::{DialStatus, HubStatus};
+use vudial_core::status::{DialStatus, HubStatus, ProvisionState, ProvisionStatus};
 use vudial_core::{Config, Status, face};
+use vudial_hw::hub::PROVISION_SETTLE;
 use vudial_hw::{EasingConfig, Error as HwError, Hub, Rgbw, Transport, eink};
 
 /// Consecutive request timeouts that end a session.
@@ -24,6 +25,10 @@ pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 /// Interval of the device-map check that detects a silent hub or a changed
 /// bus while no dial traffic is due.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Provisioning rounds per request; one dial is added per round. Arbitrary:
+/// the real chain limit is unverified.
+pub const MAX_PROVISION_ROUNDS: usize = 100;
 
 /// A hub error that ends the session: the port is unusable.
 #[derive(Debug)]
@@ -104,6 +109,7 @@ pub struct Session<T: Transport> {
     dirty: bool,
     timeouts: u32,
     next_probe: Instant,
+    provision_settle: Duration,
 }
 
 impl<T: Transport> Session<T> {
@@ -118,6 +124,7 @@ impl<T: Transport> Session<T> {
             dirty: true,
             timeouts: 0,
             next_probe: now + PROBE_INTERVAL,
+            provision_settle: PROVISION_SETTLE,
         };
         d.discover()?;
         d.apply_config(config, now)?;
@@ -298,6 +305,24 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// Register unprovisioned dials, then rediscover and re-apply the
+    /// config. Returns the UIDs that were not on the bus before. Any hub
+    /// error ends the session.
+    pub fn provision(&mut self, now: Instant) -> Result<Vec<String>> {
+        let before: Vec<String> = self.bus.iter().map(|(_, u)| u.clone()).collect();
+        self.hub
+            .provision_all(self.provision_settle, MAX_PROVISION_ROUNDS)
+            .map_err(Fatal)?;
+        self.discover()?;
+        self.apply_config(self.config.clone(), now)?;
+        Ok(self
+            .bus
+            .iter()
+            .filter(|(_, u)| !before.contains(u))
+            .map(|(_, u)| u.clone())
+            .collect())
+    }
+
     /// Read the device map. Detects a hub that stopped answering while no
     /// dial traffic is due; if the online set differs from the known bus,
     /// rediscover and re-apply the config.
@@ -391,6 +416,7 @@ impl<T: Transport> Session<T> {
                     }
                 })
                 .collect(),
+            provision: None,
         }
     }
 
@@ -422,6 +448,8 @@ pub struct Daemon<T: Transport> {
     /// Path of the last connected hub, kept in the status while disconnected.
     path: String,
     dirty: bool,
+    /// Latest provisioning request and its result.
+    provision: Option<ProvisionStatus>,
 }
 
 impl<T: Transport> Daemon<T> {
@@ -435,6 +463,7 @@ impl<T: Transport> Daemon<T> {
             connect_error: String::new(),
             path: String::new(),
             dirty: true,
+            provision: None,
         }
     }
 
@@ -515,14 +544,62 @@ impl<T: Transport> Daemon<T> {
     }
 
     pub fn status(&self, updated: u64) -> Status {
-        match &self.session {
+        let mut status = match &self.session {
             Some(s) => s.status(updated),
             None => Status {
                 updated,
                 hub: HubStatus { path: self.path.clone(), connected: false },
                 dials: Vec::new(),
+                provision: None,
             },
+        };
+        status.provision = self.provision.clone();
+        status
+    }
+
+    /// Accept provisioning request `id`: state `running`, or `failed` when
+    /// no hub is connected. Write the status, then call
+    /// [`Daemon::run_provision`], so readers see `running` during the run.
+    pub fn start_provision(&mut self, id: u64) {
+        let (state, error) = match self.session {
+            Some(_) => (ProvisionState::Running, String::new()),
+            None => (ProvisionState::Failed, "hub not connected".to_string()),
+        };
+        match error.as_str() {
+            "" => eprintln!("provisioning request {id}: started"),
+            e => eprintln!("provisioning request {id}: failed: {e}"),
         }
+        self.provision = Some(ProvisionStatus { id, state, added: Vec::new(), error });
+        self.dirty = true;
+    }
+
+    /// Run a request accepted by [`Daemon::start_provision`]. Blocks for
+    /// about 2 s per new dial.
+    pub fn run_provision(&mut self, now: Instant) {
+        let Some(mut p) = self.provision.take() else { return };
+        if p.state == ProvisionState::Running {
+            let r = match self.session.as_mut() {
+                Some(s) => s.provision(now),
+                None => Err(Fatal(HwError::Io(std::io::ErrorKind::NotConnected.into()))),
+            };
+            match r {
+                Ok(added) => {
+                    eprintln!("provisioning request {}: added {added:?}", p.id);
+                    p.state = ProvisionState::Done;
+                    p.added = added;
+                }
+                Err(e) => {
+                    eprintln!("provisioning request {}: failed: {e}", p.id);
+                    p.state = ProvisionState::Failed;
+                    p.error = e.to_string();
+                    if self.session.is_some() {
+                        self.lose(e, now);
+                    }
+                }
+            }
+            self.dirty = true;
+        }
+        self.provision = Some(p);
     }
 
     /// Park every online dial; hub errors are logged.
@@ -872,5 +949,63 @@ mod tests {
         d.tick(now + PROBE_INTERVAL).unwrap();
         assert_eq!(sent(&d).len(), 1);
         assert_eq!(d.next_due(), now + 2 * PROBE_INTERVAL);
+    }
+
+    #[test]
+    fn provision_adds_new_dial_and_reports_it() {
+        let mut m = discovery();
+        m.reply_line(b"<070300020101\r\n").end_reply(); // before: [0, 1]
+        ok(&mut m, 2); // provision, rescan
+        m.reply_line(b"<07030003010101\r\n").end_reply(); // [0, 1, 2]
+        ok(&mut m, 2);
+        m.reply_line(b"<07030003010101\r\n").end_reply(); // unchanged: stop
+        m.reply_status(HwStatus::Ok); // discover: rescan
+        m.reply_line(b"<07030003010101\r\n").end_reply();
+        m.reply_line(b"<0B020001AA\r\n").end_reply();
+        m.reply_line(b"<0B020001BB\r\n").end_reply();
+        m.reply_line(b"<0B020001CC\r\n").end_reply();
+        let (connect, _) = connector(vec![m]);
+        let now = Instant::now();
+        let mut d = Daemon::new(Config::default(), connect, now);
+        d.tick(now);
+        d.session.as_mut().unwrap().provision_settle = Duration::ZERO;
+
+        d.start_provision(9);
+        let p = d.status(0).provision.unwrap();
+        assert_eq!((p.id, p.state), (9, ProvisionState::Running));
+        d.run_provision(now);
+        let s = d.status(0);
+        let p = s.provision.unwrap();
+        assert_eq!((p.id, p.state, p.added), (9, ProvisionState::Done, vec!["CC".to_string()]));
+        assert_eq!(s.dials.len(), 3);
+        assert!(d.connected());
+    }
+
+    #[test]
+    fn provision_without_hub_fails() {
+        let (connect, _) = connector(vec![]);
+        let now = Instant::now();
+        let mut d = Daemon::new(Config::default(), connect, now);
+        d.tick(now);
+        d.start_provision(3);
+        d.run_provision(now);
+        let p = d.status(0).provision.unwrap();
+        assert_eq!((p.state, p.error.as_str()), (ProvisionState::Failed, "hub not connected"));
+    }
+
+    #[test]
+    fn provision_hub_error_fails_and_ends_session() {
+        // Discovery, then no replies: the device-map read times out.
+        let (connect, _) = connector(vec![discovery()]);
+        let now = Instant::now();
+        let mut d = Daemon::new(Config::default(), connect, now);
+        d.tick(now);
+        d.session.as_mut().unwrap().provision_settle = Duration::ZERO;
+        d.start_provision(4);
+        d.run_provision(now);
+        let p = d.status(0).provision.unwrap();
+        assert_eq!(p.state, ProvisionState::Failed);
+        assert!(p.error.contains("timed out"));
+        assert!(!d.connected());
     }
 }

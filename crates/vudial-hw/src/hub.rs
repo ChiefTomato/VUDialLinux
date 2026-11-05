@@ -23,6 +23,11 @@ pub fn gap_free(cmd: Command) -> bool {
         Command::SetDialPercSingle | Command::SetDialPercMultiple | Command::SetRgbBacklight
     )
 }
+/// Wait after PROVISION_DEVICE before rescanning. A 0.2 s wait made the
+/// following rescan time out once on hardware; 1 s did not (2026-11-04).
+pub const PROVISION_SETTLE: Duration = Duration::from_secs(1);
+/// Rescan retries per provisioning round.
+pub const PROVISION_RESCAN_RETRIES: usize = 3;
 /// Pause after each image chunk, as in the reference.
 pub const DEFAULT_CHUNK_DELAY: Duration = Duration::from_millis(200);
 /// Image bytes per IMG_DATA request. The reference sends 1000 plus the dial
@@ -147,6 +152,41 @@ impl<T: Transport> Hub<T> {
     pub fn provision(&mut self) -> Result<()> {
         self.request(Command::ProvisionDevice, DataType::None, vec![])?;
         Ok(())
+    }
+
+    /// Register all unprovisioned dials, one per round as the hub does:
+    /// PROVISION_DEVICE, wait `settle`, rescan (retried up to
+    /// [`PROVISION_RESCAN_RETRIES`] times on timeout, waiting `settle` before
+    /// each retry), read the device map. Stops when a round adds no dial or
+    /// after `max_rounds`. A non-OK reply to PROVISION_DEVICE is not fatal;
+    /// the rescan decides whether a dial was added. Returns the online dials
+    /// after the last round. Changes hub state.
+    pub fn provision_all(&mut self, settle: Duration, max_rounds: usize) -> Result<Vec<u8>> {
+        let mut online = self.online_dials()?;
+        for _ in 0..max_rounds {
+            if let Err(e @ Error::Io(_)) = self.provision() {
+                return Err(e);
+            }
+            std::thread::sleep(settle);
+            let mut retries = 0;
+            loop {
+                match self.rescan_bus() {
+                    Ok(()) => break,
+                    Err(Error::Timeout) if retries < PROVISION_RESCAN_RETRIES => {
+                        retries += 1;
+                        std::thread::sleep(settle);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let now = self.online_dials()?;
+            let grew = now.len() > online.len();
+            online = now;
+            if !grew {
+                break;
+            }
+        }
+        Ok(online)
     }
 
     /// Online state per bus slot; the slot index is the position.
@@ -448,6 +488,34 @@ mod tests {
         let mut h = hub(m);
         h.provision().unwrap();
         assert_eq!(h.transport().written(), &[b">08010000\r\n".to_vec()]);
+    }
+
+    #[test]
+    fn provision_all_repeats_until_no_new_dial() {
+        let mut m = MockTransport::new();
+        m.reply_line(b"<0703000101\r\n").end_reply(); // before: [0]
+        m.reply_status(Status::Ok); // provision
+        m.reply_status(Status::Ok); // rescan
+        m.reply_line(b"<070300020101\r\n").end_reply(); // [0, 1]
+        m.reply_status(Status::Busy); // provision: not fatal
+        m.reply_timeout(); // rescan timeout, retried
+        m.reply_status(Status::Ok);
+        m.reply_line(b"<070300020101\r\n").end_reply(); // unchanged: stop
+        let mut h = hub(m);
+        assert_eq!(h.provision_all(Duration::ZERO, 100).unwrap(), vec![0, 1]);
+        assert_eq!(h.transport().written().len(), 8);
+    }
+
+    #[test]
+    fn provision_all_respects_round_cap() {
+        let mut m = MockTransport::new();
+        m.reply_line(b"<0703000100\r\n").end_reply(); // before: []
+        m.reply_status(Status::Ok);
+        m.reply_status(Status::Ok);
+        m.reply_line(b"<0703000101\r\n").end_reply(); // [0]
+        let mut h = hub(m);
+        assert_eq!(h.provision_all(Duration::ZERO, 1).unwrap(), vec![0]);
+        assert_eq!(h.transport().written().len(), 4);
     }
 
     #[test]

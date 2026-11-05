@@ -159,6 +159,21 @@ Implemented in `crates/vudiald/src/{main.rs,daemon.rs}`. Usage: `vudiald [--conf
 - Shutdown: every online dial (configured or not) set to 0 % and backlight off.
 - Face upload (~1.8 s per dial) happens on every daemon start; the daemon cannot read back what the panel shows.
 
+## Provisioning
+
+Dials that are not yet provisioned are registered only on an explicit operator request, never automatically.
+
+- Request file: `$XDG_RUNTIME_DIR/vudial/provision` (same dir as the status, mode 0700), TOML `id = <u64>`, written atomically by the TUI after a confirmation prompt. No socket, no listener.
+- vudiald watches the runtime dir. When the file appears, the daemon reads the id, deletes the file, and:
+  - if no hub is connected, it writes state `failed` with "hub not connected";
+  - otherwise it writes state `running`, then runs the loop: PROVISION_DEVICE, 1 s settle, rescan (retried up to 3 times on timeout), read the map; it repeats until a round adds no dial, capped at 100 rounds. Then it rediscovers, re-applies the config, and writes state `done` with the added UIDs. Dial updates pause during the loop (~2 s per new dial).
+- A request file present when the daemon starts is deleted and logged, not executed, so provisioning never happens without a request made while the daemon runs. The runtime dir is cleared at logout and reboot, so no request survives a reboot.
+- Status: optional `[provision] id, state = running|done|failed, added = [UIDs], error`. The TUI matches `id` to its request.
+- `vudiald --provision`: runs the same loop once on its own port and prints the added UIDs; meant for setup before the service runs. Fails with "port busy" while the daemon holds the port (exclusive open).
+- Implemented: `Hub::provision_all` (vudial-hw), `Session::provision` / `Daemon::{start_provision, run_provision}` (vudiald), `ProvisionRequest`, `ProvisionStatus` (vudial-core `status.rs`), `fs::provision_request_path`.
+- Rejected alternatives: a config flag (a one-shot request stored in persistent config, ambiguous on restart) and a CLI only (requires stopping the service).
+- The 100-round cap is arbitrary (chain limit unverified). Re-provisioning after a hub power cycle, if it turns out to be needed, uses the same request.
+
 ## Hardware test log
 
 - 2026-11-02, step 3 probe (`cargo run -p vudial-hw --example probe`): hub at `/dev/serial/by-id/usb-FTDI_FT230X_Basic_UART_DQ0148OI-if00-port0`. 1 dial online (slot 0). UID `240063000750524834313020`, FW `20231218`, HW `KaranovicResearch/Hub_and_Dial_G050`, protocol `v1`, build `0ac0d90c14275b982861b624f5803f88b105f4f2`.
@@ -170,6 +185,7 @@ Implemented in `crates/vudiald/src/{main.rs,daemon.rs}`. Usage: `vudiald [--conf
 - 2026-11-05, set-command gap (`cargo run -p vudial-hw --example gap_test -- ROUNDS 0`, 4 dials, 1.5 s timeout, 3 runs: 10, 20, 20 rounds): 0x03 per dial 0/200 lost, 0x13 per dial 0/200 lost, 0x04 for all dials 0/50 lost, interleaved 0x03+0x13 per dial 0/400 lost; average 16 ms per request for every command and dial. Needle and backlight changes visually confirmed by the operator. After limiting the gap (below): `gap_test -- 5 100` again 16 ms/request, 0/85 lost; probe returns info for all 4 dials.
 - 2026-11-05, step 9 (`vudiald --config` with a test config: cpu with thresholds at 500 ms, two file sources, ram, generated face on dial 3): all 4 dials discovered and configured, status file written; file value 20 → 85 reflected in status within 2 s; config edit reloaded only the changed dial; invalid TOML rejected with previous config kept; SIGHUP reload; SIGTERM parked all dials and wrote `connected = false`. First run found a reload loop (inotify access events from reading the config), fixed by ignoring access events. Re-run with a timed sequence (start, file values 20 → 85 and 60 → 10, backlight change via config edit, SIGTERM at 30 s): generated face on dial 3, threshold/base backlights, needle moves, reload colour change and shutdown to 0 %/off all visually confirmed by the operator.
 - 2026-11-05, step 10 (vudiald running with the 4-dial test config, USB cable unplugged ~10 s and replugged): unplug gave an I/O error → session ended, `connected = false`; retries logged "no hub ... attached"; first open after replug timed out on rescan twice (initial + retry) → session ended; next attempt 2 s later connected, all 4 dials rediscovered and reconfigured. Face redraw, needles and backlights restored, visually confirmed by the operator. SIGTERM afterwards parked all dials.
+- 2026-11-05, step 11 provisioning trigger (4 provisioned dials, no unprovisioned dial available): request file present before start deleted and logged, not run; request `id = 42` written while running: status `running` within 0.5 s, then `done`, `added = []`, 4 dials, request file deleted; `vudiald --provision` while the daemon ran: "Device or resource busy" with hint, exit 1; `--provision` with the daemon stopped: 4 online before, `added: 0`, exit 0. The dial-added path is tested only with the mock hub.
 - 2026-11-03, step 7 (`cargo run -p vudial-core --example sources`): all sources opened and sampled 5x at 1 s: cpu, ram, disk `/`, file, net eno1/wlan0 rx/tx, 18 hwmon temperatures (nvme x2, k10temp, asusec, spd5118 x2, amdgpu, mt7921_phy0), AMD Radeon 610M (card0) load/memory/temp, NVIDIA RTX 4090 (NVML) load/memory/temp. `asusec T_Sensor` reads 0 °C (likely no probe attached; unverified).
 
 ## Open questions
@@ -177,6 +193,7 @@ Implemented in `crates/vudiald/src/{main.rs,daemon.rs}`. Usage: `vudiald [--conf
 - Hub address-slot limit for chains with more than 4 dials: verify against hardware. The device map reports 100 slots; 4 dials verified on 2026-11-04; the real chain limit is unverified.
 - Request gap: exact minimum between 0 and 50 ms for info requests; whether e-ink commands (0x0D–0x10) are dropped without a gap; why dial 0 answers info requests ~10x faster than dials 1–3. Set commands (0x03, 0x13, 0x04) need no gap (2026-11-05 test). Re-validation result: the reference uses per-dial 0x03 with no sleep, which rules out explanation (a), a single 0x04; the drop affects info requests, not set commands (explanation (c)). Decision: the gap is skipped only between verified set commands (`hub::gap_free`); all other commands keep it until tested.
 - Whether provisioning persists across hub power cycles.
+- Provisioning via request file / `--provision` with an actually unprovisioned dial: untested on hardware (no spare dial); the loop itself was verified with `--example provision` on 2026-11-04.
 - License.
 - Intermittent timeout on the first command after opening the port (seen twice on 2026-11-04; reproduced on 2026-11-05 right after replugging the hub, where both the rescan and its retry timed out). Likely the hub still starting up; exact settle time unknown. Handled by the reconnect loop (next attempt after 2 s succeeded).
 - Calibration via config (0x05/0x06) is sent by vudiald when set but untested on hardware; it is persistent on the dial.
@@ -186,7 +203,7 @@ Implemented in `crates/vudiald/src/{main.rs,daemon.rs}`. Usage: `vudiald [--conf
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-11. **vudial-tui**: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config. Provisioning of new dials as an explicit operator action (mechanism TBD: the TUI cannot open the serial port, so it needs a daemon-side trigger without IPC, e.g. a config flag, or a separate CLI command run while the daemon is stopped).
+11. **vudial-tui**: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config, "Provision new dials" action (writes the request file, shows the `[provision]` result).
 12. **Packaging**: systemd user unit, udev rule, README install steps for `cargo install`.
 13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions. Re-validate the request gap (see Open questions).
 14. Address open questions.

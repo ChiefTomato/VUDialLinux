@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 pub const APP_DIR: &str = "vudial";
 pub const CONFIG_FILE: &str = "config.toml";
 pub const STATUS_FILE: &str = "status";
+pub const PROVISION_FILE: &str = "provision";
 
 /// `$XDG_CONFIG_HOME/vudial/config.toml`, falling back to
 /// `$HOME/.config/vudial/config.toml`.
@@ -21,6 +22,11 @@ pub fn config_path() -> Result<PathBuf> {
 /// `$XDG_RUNTIME_DIR/vudial/status`. There is no fallback.
 pub fn status_path() -> Result<PathBuf> {
     status_path_from(|k| std::env::var_os(k))
+}
+
+/// `$XDG_RUNTIME_DIR/vudial/provision`, the provisioning request file.
+pub fn provision_request_path() -> Result<PathBuf> {
+    Ok(status_path()?.with_file_name(PROVISION_FILE))
 }
 
 /// An environment value as a path, if set and absolute. Relative values are
