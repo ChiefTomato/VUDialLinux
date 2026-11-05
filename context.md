@@ -159,6 +159,17 @@ Implemented in `crates/vudiald/src/{main.rs,daemon.rs}`. Usage: `vudiald [--conf
 - Shutdown: every online dial (configured or not) set to 0 % and backlight off.
 - Face upload (~1.8 s per dial) happens on every daemon start; the daemon cannot read back what the panel shows.
 
+## TUI
+
+Implemented in `crates/vudial-tui/src/{main.rs,app.rs,form.rs,ui.rs}`. Usage: `vudial-tui [--config PATH]`. Never opens the serial port.
+
+- List: hub line (path, connected; "stale" when the status is older than 15 s), one row per online dial from the status plus configured dials that are offline: bus index, UID, name, source, needle %, raw value with unit, status/error. Status re-read every 1 s.
+- Keys: Enter edit dial (unconfigured dials start as `cpu`), `x` remove dial config (confirm), `s` daemon settings, `p` provision (confirm, writes the request file, footer follows `[provision]` by id), `r` reload config, `q` quit.
+- Editor: fields per dial, source-specific and face-specific fields shown only when relevant; Left/Right cycles choices and suggestions (interfaces from `/sys/class/net`, hwmon sensors, face units). Compound text: colour `r,g,b,w`; thresholds `above=r,g,b,w; ...`; easing `a,b,c,d`; calibration `max,half`.
+- Source preview: the editor samples the selected source itself (`vudial_core::source`) every 1 s and shows `Source: <value> <unit> → <percent> % with range a–b · unit <u>, example range a–b`. Units from `source::unit`; example ranges from `source::example_range` (judgement: 0–100 %, 20–90 °C, 0–125M B/s).
+- Save: re-reads the config from disk, applies the change, validates, writes atomically; on error the editor stays open with the message.
+- Status `[[dials]] value` (optional): raw source value written by vudiald.
+
 ## Provisioning
 
 Dials that are not yet provisioned are registered only on an explicit operator request, never automatically.
@@ -186,6 +197,7 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - 2026-11-05, step 9 (`vudiald --config` with a test config: cpu with thresholds at 500 ms, two file sources, ram, generated face on dial 3): all 4 dials discovered and configured, status file written; file value 20 → 85 reflected in status within 2 s; config edit reloaded only the changed dial; invalid TOML rejected with previous config kept; SIGHUP reload; SIGTERM parked all dials and wrote `connected = false`. First run found a reload loop (inotify access events from reading the config), fixed by ignoring access events. Re-run with a timed sequence (start, file values 20 → 85 and 60 → 10, backlight change via config edit, SIGTERM at 30 s): generated face on dial 3, threshold/base backlights, needle moves, reload colour change and shutdown to 0 %/off all visually confirmed by the operator.
 - 2026-11-05, step 10 (vudiald running with the 4-dial test config, USB cable unplugged ~10 s and replugged): unplug gave an I/O error → session ended, `connected = false`; retries logged "no hub ... attached"; first open after replug timed out on rescan twice (initial + retry) → session ended; next attempt 2 s later connected, all 4 dials rediscovered and reconfigured. Face redraw, needles and backlights restored, visually confirmed by the operator. SIGTERM afterwards parked all dials.
 - 2026-11-05, step 11 provisioning trigger (4 provisioned dials, no unprovisioned dial available): request file present before start deleted and logged, not run; request `id = 42` written while running: status `running` within 0.5 s, then `done`, `added = []`, 4 dials, request file deleted; `vudiald --provision` while the daemon ran: "Device or resource busy" with hint, exit 1; `--provision` with the daemon stopped: 4 online before, `added: 0`, exit 0. The dial-added path is tested only with the mock hub.
+- 2026-11-05, step 11 TUI: list, editor (cpu/ram/gpu/temp sources, generated faces on all 4 dials), save + daemon reload confirmed working by the operator. On the following daemon restart: all 4 faces were redrawn (by design so far) and one dial's backlight was not set correctly (under investigation).
 - 2026-11-03, step 7 (`cargo run -p vudial-core --example sources`): all sources opened and sampled 5x at 1 s: cpu, ram, disk `/`, file, net eno1/wlan0 rx/tx, 18 hwmon temperatures (nvme x2, k10temp, asusec, spd5118 x2, amdgpu, mt7921_phy0), AMD Radeon 610M (card0) load/memory/temp, NVIDIA RTX 4090 (NVML) load/memory/temp. `asusec T_Sensor` reads 0 °C (likely no probe attached; unverified).
 
 ## Open questions
@@ -203,7 +215,8 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-11. **vudial-tui**: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config, "Provision new dials" action (writes the request file, shows the `[provision]` result).
+11. **vudial-tui** (implemented, see TUI; open: avoid face redraw on every daemon start, lost backlight after face upload)
+11c. **vudial-tui** original scope: dial list and live values from the status file, per-dial editor (source, interval, range, face, backlight, thresholds, calibration, easing), save config, "Provision new dials" action (writes the request file, shows the `[provision]` result).
 12. **Packaging**: systemd user unit, udev rule, README install steps for `cargo install`.
 13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions. Re-validate the request gap (see Open questions).
 14. Address open questions.

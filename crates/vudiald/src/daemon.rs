@@ -94,6 +94,8 @@ struct Dial {
     /// Last values the hub accepted; writes are skipped while unchanged.
     percent: Option<u8>,
     color: Option<Rgbw>,
+    /// Last sampled source value, for the status.
+    value: Option<f64>,
     error: String,
 }
 
@@ -255,6 +257,7 @@ impl<T: Transport> Session<T> {
             next_due: now,
             percent,
             color,
+            value: None,
             error: errors.join("; "),
         };
         if dial.sampler.is_none() {
@@ -340,9 +343,9 @@ impl<T: Transport> Session<T> {
     }
 
     fn update(&mut self, dial: &mut Dial) -> Result<()> {
-        let before = (dial.percent, dial.color, dial.error.clone());
+        let before = (dial.percent, dial.color, dial.value, dial.error.clone());
         let r = self.update_inner(dial);
-        if before != (dial.percent, dial.color, dial.error.clone()) {
+        if before != (dial.percent, dial.color, dial.value, dial.error.clone()) {
             self.dirty = true;
         }
         r
@@ -354,7 +357,10 @@ impl<T: Transport> Session<T> {
         }
         let sampler = dial.sampler.as_mut().expect("opened above");
         let value = match sampler.sample() {
-            Ok(Some(v)) => v,
+            Ok(Some(v)) => {
+                dial.value = Some(v);
+                v
+            }
             Ok(None) => return Ok(()),
             Err(e) => {
                 dial.error = format!("source: {e}");
@@ -412,6 +418,7 @@ impl<T: Transport> Session<T> {
                         uid: uid.clone(),
                         name: d.map(|d| d.cfg.name.clone()).unwrap_or_default(),
                         percent: d.and_then(|d| d.percent).unwrap_or(0),
+                        value: d.and_then(|d| d.value),
                         error: d.map(|d| d.error.clone()).unwrap_or_default(),
                     }
                 })
@@ -748,6 +755,8 @@ mod tests {
         let s = d.status(0);
         assert_eq!(s.dials.len(), 2);
         assert_eq!((s.dials[0].uid.as_str(), s.dials[0].percent), (UID0, 75));
+        assert_eq!(s.dials[0].value, Some(75.0));
+        assert_eq!(s.dials[1].value, None);
         assert_eq!((s.dials[1].uid.as_str(), s.dials[1].percent), (UID1, 0));
     }
 

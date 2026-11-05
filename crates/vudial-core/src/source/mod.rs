@@ -21,7 +21,7 @@ mod system;
 use std::fmt::Display;
 use std::path::Path;
 
-use crate::config::{GpuVendor, Range, Source};
+use crate::config::{GpuMetric, GpuVendor, Range, Source};
 use crate::error::{Error, Result};
 
 pub const SYS_ROOT: &str = "/sys";
@@ -49,6 +49,31 @@ pub fn open(source: &Source) -> Result<Box<dyn Sampler>> {
         }
         Source::File { path } => Box::new(file::ValueFile::new(path)),
     })
+}
+
+/// Unit of the values `source` produces, as shown to the operator; empty
+/// for `file` (the file defines it).
+pub fn unit(source: &Source) -> &'static str {
+    match source {
+        Source::Cpu {} | Source::Ram {} | Source::Disk { .. } => "%",
+        Source::Gpu { metric: GpuMetric::Load | GpuMetric::Memory, .. } => "%",
+        Source::Temp { .. } | Source::Gpu { metric: GpuMetric::Temp, .. } => "°C",
+        Source::Net { .. } => "B/s",
+        Source::File { .. } => "",
+    }
+}
+
+/// A starting point for `range`, chosen by judgement, not measured: the
+/// full scale for percentages, 20–90 °C for temperatures, 1 Gbit/s
+/// (125 MB/s) for network. `None` for `file`.
+pub fn example_range(source: &Source) -> Option<Range> {
+    let r = |min, max| Some(Range { min, max });
+    match unit(source) {
+        "%" => r(0.0, 100.0),
+        "°C" => r(20.0, 90.0),
+        "B/s" => r(0.0, 125_000_000.0),
+        _ => None,
+    }
 }
 
 /// Map `value` linearly from `range` to 0–100, clamped and rounded.
@@ -95,6 +120,21 @@ fn ratio_percent(used: f64, total: f64, what: &str) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn units_and_example_ranges() {
+        use crate::config::NetDirection;
+        let gpu = |metric| Source::Gpu { vendor: GpuVendor::Amd, index: 0, metric };
+        assert_eq!(unit(&Source::Cpu {}), "%");
+        assert_eq!(unit(&gpu(GpuMetric::Memory)), "%");
+        assert_eq!(unit(&gpu(GpuMetric::Temp)), "°C");
+        assert_eq!(unit(&Source::Temp { sensor: "x".into() }), "°C");
+        let net = Source::Net { iface: "eno1".into(), direction: NetDirection::Rx };
+        assert_eq!(unit(&net), "B/s");
+        assert_eq!(example_range(&net).unwrap().max, 125_000_000.0);
+        assert_eq!(example_range(&Source::Temp { sensor: "x".into() }).unwrap().min, 20.0);
+        assert!(example_range(&Source::File { path: "/x".into() }).is_none());
+    }
 
     fn r(min: f64, max: f64) -> Range {
         Range { min, max }

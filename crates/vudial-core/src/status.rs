@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::fs::write_atomic;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     /// Unix time of the write, in seconds.
     pub updated: u64,
@@ -74,7 +74,7 @@ pub struct HubStatus {
     pub connected: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DialStatus {
     /// Bus index at the time of the write.
     pub index: u8,
@@ -84,6 +84,10 @@ pub struct DialStatus {
     /// Last needle value sent, 0–100.
     #[serde(default)]
     pub percent: u8,
+    /// Last raw source value, in the source's unit (see
+    /// [`crate::source::unit`]); absent until the first sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
     /// Last error, empty if none.
     #[serde(default)]
     pub error: String,
@@ -122,6 +126,7 @@ mod tests {
                     uid: "240063000750524834313020".into(),
                     name: "CPU".into(),
                     percent: 42,
+                    value: Some(42.25),
                     error: String::new(),
                 },
                 DialStatus {
@@ -129,6 +134,7 @@ mod tests {
                     uid: "AB01".into(),
                     name: String::new(),
                     percent: 0,
+                    value: None,
                     error: "hub returned status DeviceOffline".into(),
                 },
             ],
