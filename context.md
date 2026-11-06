@@ -158,7 +158,7 @@ Implemented in `crates/vudiald/src/{main.rs,daemon.rs}`. Usage: `vudiald [--conf
 - Reload: config dir watched with `notify` (atomic saves replace the file by rename); access events are ignored, since reading the file raises them. SIGHUP also reloads. Invalid config is logged and the previous one kept. Unchanged dials keep state; dials removed from the config are parked. Samplers are kept when `source` is unchanged. A changed `daemon.port` parks the dials and reconnects.
 - Status: written on change (at most 1/s) and every 5 s. Lists all online dials; unconfigured ones have an empty name. While disconnected and on exit: `connected = false`, no dials, last hub path.
 - Shutdown: every online dial (configured or not) set to 0 % and backlight off. Each command is retried up to `PARK_ATTEMPTS` (3) times on timeout or error status; if one times out on every attempt, the hub is treated as unresponsive and the remaining dials are skipped (worst case ~6 s). I/O errors end it at once.
-- Face cache: `$XDG_STATE_HOME/vudial/faces` (fallback `~/.local/state/vudial/faces`), TOML UID → FNV-1a 64 hash of the packed image. A face is uploaded only when its hash differs (start, reconnect, config change). Deleting the file forces a redraw on the next start; the daemon cannot see if something else drew on a panel.
+- Face cache: `$XDG_STATE_HOME/vudial/faces` (fallback `~/.local/state/vudial/faces`), TOML UID → FNV-1a 64 hash of the packed image. A face is uploaded only when its hash differs (start, reconnect, config change). Logged as "face redrawn (N s)" or "face unchanged, not redrawn". Deleting the file forces a redraw on the next start; the daemon cannot see if something else drew on a panel.
 - Resend: needle and backlight are resent every 30 s (`RESEND_INTERVAL`) even when unchanged, since the hub's OK does not confirm the dial executed a set command.
 
 ## TUI
@@ -225,7 +225,6 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - License.
 - Intermittent timeout on the first command after opening the port (seen twice on 2026-11-04; reproduced on 2026-11-05 right after replugging the hub, where both the rescan and its retry timed out). Likely the hub still starting up; exact settle time unknown. Handled by the reconnect loop (next attempt after 2 s succeeded).
 - Calibration via config (0x05/0x06) is sent by vudiald when set but untested on hardware; it is persistent on the dial.
-- Logging: a face upload is not logged (only "face unchanged, not redrawn"); add a "face redrawn" line.
 - Step 4 leftovers on hardware: calibration (0x05/0x06) and DIAL_POWER (0x0A) behaviour, incl. whether a rescan is needed after power-on.
 
 ## Project execution steps

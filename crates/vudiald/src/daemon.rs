@@ -255,9 +255,16 @@ impl<T: Transport> Session<T> {
                         if self.faces.borrow().shows(uid, &h) {
                             eprintln!("dial {index} ({uid}): face unchanged, not redrawn");
                         } else {
+                            let t0 = Instant::now();
                             let r = self.hub.upload_image(index, &packed);
                             match split(r, &mut self.timeouts)? {
-                                Ok(()) => self.faces.borrow_mut().set(uid, h),
+                                Ok(()) => {
+                                    eprintln!(
+                                        "dial {index} ({uid}): face redrawn ({:.1} s)",
+                                        t0.elapsed().as_secs_f64()
+                                    );
+                                    self.faces.borrow_mut().set(uid, h);
+                                }
                                 Err(e) => errors.push(format!("face: {e}")),
                             }
                         }
