@@ -519,7 +519,7 @@ mod tests {
         press(&mut app, KeyCode::Backspace);
         press(&mut app, KeyCode::Backspace);
         press(&mut app, KeyCode::Backspace);
-        typ(&mut app, "10"); // below min_interval_ms 500
+        typ(&mut app, "10"); // below min_interval_ms 250
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.mode, Mode::EditDial { .. }));
         assert!(app.message.contains("interval_ms"), "{}", app.message);

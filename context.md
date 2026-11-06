@@ -61,7 +61,7 @@ Derived from the VU-Server source. The reference repo has no license detected by
 | Dial identity | Hardware UID | Config keyed by UID; bus index resolved at runtime. |
 | Data sources | System metrics, GPU metrics, file/FIFO | CPU, RAM, disk, network, hwmon temperatures; NVIDIA/AMD GPU; numeric value from a file or FIFO. |
 | Visuals | E-ink image, generated face, RGBW backlight, threshold colors | Generated face: label, unit, scale rendered to 200x144 1-bit. |
-| Update rate | Per-dial interval, clamped | Minimum clamp (value TBD after hardware tests); skip write when value unchanged. |
+| Update rate | Per-dial interval, clamped | `min_interval_ms` default 250 (measured 2026-11-06, see test log); skip write when value unchanged. |
 | HW features v1 | Calibration, easing, hot-plug | Reconnect and rescan on hub disconnect. |
 | Shutdown | Zero needle, backlight off | On SIGTERM/SIGINT and clean exit. |
 | Service | systemd user service | `dist/vudiald.service`: `ExecStart=%h/.cargo/bin/vudiald`, `Restart=on-failure`, `RestartSec=2`, `ExecReload` = SIGHUP, `NoNewPrivileges=yes`, `WantedBy=default.target`. `PrivateTmp=` not used: in user services it implicitly enables `PrivateUsers=` and the daemon does not use /tmp. Serial access via udev rule `dist/70-vudial.rules` (uaccess, installed to `/etc/udev/rules.d/`). Matches all FTDI 0403:6015 devices. Install steps in `README.md`. |
@@ -112,7 +112,7 @@ Dependency direction: `vudiald` → `vudial-core` + `vudial-hw`; `vudial-tui` �
 Defined in `crates/vudial-core/src/{config.rs,status.rs}`; atomic write and paths in `fs.rs`.
 
 - Config `$XDG_CONFIG_HOME/vudial/config.toml` (fallback `$HOME/.config`). Unknown keys are errors. Validated on load and before save.
-  - `[daemon]`: `port` (`"auto"` or absolute path), `min_interval_ms` (default 500, placeholder until step 13).
+  - `[daemon]`: `port` (`"auto"` or absolute path), `min_interval_ms` (default 250, measured with 6 dials on 2026-11-06; only `> 0` enforced).
   - `[dials."<UID>"]` (UID = uppercase hex): `name`, `interval_ms` (default 1000, >= `min_interval_ms`), `source` (required, tagged by `kind`: `cpu`, `ram`, `disk{mount}`, `net{iface, direction=rx|tx}` (bytes/s, scaled by `range`), `temp{sensor}`, `gpu{vendor=nvidia|amd, index, metric=load|memory|temp}`, `file{path}`), `range{min,max}` (default 0–100, min < max), `backlight{r,g,b,w}`, `thresholds[{above, color}]` (strictly ascending), optional `face` (`generated{label,unit}` or `image{path}`), `easing{dial_step,dial_period,backlight_step,backlight_period}`, `calibration{max,half}`.
   - Paths in `source` and `face` must be absolute; existence is not checked at load.
   - serde ignores extra keys on internally tagged unit variants, so `cpu`/`ram` are empty struct variants (`Source::Cpu {}`).
@@ -208,9 +208,10 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - 2026-11-03, step 7 (`cargo run -p vudial-core --example sources`): all sources opened and sampled 5x at 1 s: cpu, ram, disk `/`, file, net eno1/wlan0 rx/tx, 18 hwmon temperatures (nvme x2, k10temp, asusec, spd5118 x2, amdgpu, mt7921_phy0), AMD Radeon 610M (card0) load/memory/temp, NVIDIA RTX 4090 (NVML) load/memory/temp. `asusec T_Sensor` reads 0 °C (likely no probe attached; unverified).
 - 2026-11-06, step 12 install test: `cargo install --locked --path` for both binaries into `~/.cargo/bin`; udev rule already in `/etc/udev/rules.d/` (identical to `dist/`), ACL `user:andnyg:rw-` on `/dev/ttyUSB0`; unit installed to `~/.config/systemd/user/`, `enable --now`. Started with no config (config dir created, watched), 4 dials listed unconfigured; operator configured all 4 via TUI, each save applied only the changed dial. Timed sequence: `reload` (SIGHUP, "config reloaded"), `restart` (stop 0.14 s, 4 dials rediscovered in 1.3 s, all faces "unchanged, not redrawn"), `stop` (parked), `start` (restored, no redraw); `NRestarts=0`. Park, restore and no e-ink redraw visually confirmed by the operator. Service left enabled.
 - 2026-11-06, provisioning with 2 new dials (31006D…, 200069…) added to the 4-dial chain while vudiald ran: the bus probe did not see them (unprovisioned). TUI provisioning request with all 6 attached: `added = [31006D…, 200069…]`, but the map stayed `1111`: the new dials took slots 1 and 2, and 350025… / 870059… were logged "configured but not on the bus". Operator observed two dials sharing config/address. Baseline probe (daemon stopped) then read the old UIDs on slots 1 and 2: UID reads on a shared slot differ between reads. Hub power cycle with all 6: map `1001` (3 probes). New dials disconnected, power cycle: still `1001`, so the old dials 1 and 2 had also lost their addresses, cause unknown. `vudiald --provision` with the original 4: added 350025…, 870059… on slots 1 and 2, map `1111`. Power cycle with the 4: map `1111` with the same UIDs (2 probes): provisioning persists. New dials added one at a time at the end of the chain, `--provision` after each: 31006D… on slot 4, then 200069… on slot 5, map `111111`, 2 probes each stable, old slots unchanged. vudiald with 6 dials: all discovered, no errors; faces on the original 4 confirmed correct by the operator.
+- 2026-11-06, step 13 interval test (`cargo run -p vudial-hw --example interval_test`, 6 dials, vudiald stopped): per interval 10 s of 0x03 (triangle 10–90 %) + 0x13 (R/G/B) to every dial, gap-free, map read every 5 s. Pass time (12 commands) min/avg/max: 1000 ms 183/197/288, 500 ms 179/186/195, 250 ms 180/189/288 (1 overrun), 100 ms and 50 ms 184/194/288 (every pass overran, saturated at ~5 passes/s). 0 of 2072 replies lost, 0 errors; map read avg 135 ms, always 6 online. Hold after each segment (50 %, white) and 0x04 to all 6 dials (25/75/0 %) visually confirmed by the operator, as was synchronous needle movement in all segments. Decision: `DEFAULT_MIN_INTERVAL_MS` 500 → 250.
 
 ## Open questions
-- Minimum update interval clamp: determine from hardware tests (the reference uses a 0.5 s read timeout per set command).
+- Bus budget not enforced: ~16 ms per set command, so with every dial changing needle and backlight each interval, `interval >= dials x 32 ms` (judgement from the 2026-11-06 measurement). vudiald does not check this; a check or warning is possible later. Cause of the occasional +100 ms pass (288 ms) unverified, likely the map read's 100 ms gap.
 - Hub address-slot limit: the device map reports 100 slots; 6 dials verified on 2026-11-06; the real chain limit is unverified.
 - Request gap: exact minimum between 0 and 50 ms for info requests; whether e-ink commands (0x0D–0x10) are dropped without a gap; why dial 0 answers info requests ~10x faster than dials 1–3. Set commands (0x03, 0x13, 0x04) need no gap (2026-11-05 test). Re-validation result: the reference uses per-dial 0x03 with no sleep, which rules out explanation (a), a single 0x04; the drop affects info requests, not set commands (explanation (c)). Decision: the gap is skipped only between verified set commands (`hub::gap_free`); all other commands keep it until tested.
 - Why provisioning with 2 new dials attached assigned slots 1 and 2, which were in use, and why the old dials on those slots then lost their addresses (2026-11-06). Workaround: one new dial at a time.
@@ -220,13 +221,13 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - Intermittent timeout on the first command after opening the port (seen twice on 2026-11-04; reproduced on 2026-11-05 right after replugging the hub, where both the rescan and its retry timed out). Likely the hub still starting up; exact settle time unknown. Handled by the reconnect loop (next attempt after 2 s succeeded).
 - Calibration via config (0x05/0x06) is sent by vudiald when set but untested on hardware; it is persistent on the dial.
 - Logging: a face upload is not logged (only "face unchanged, not redrawn"); add a "face redrawn" line.
-- Step 4 leftovers on hardware: full-chain test and SET_DIAL_PERC_MULTIPLE with more than 1 dial; calibration (0x05/0x06) and DIAL_POWER (0x0A) behaviour, incl. whether a rescan is needed after power-on.
+- Step 4 leftovers on hardware: calibration (0x05/0x06) and DIAL_POWER (0x0A) behaviour, incl. whether a rescan is needed after power-on.
 
 ## Project execution steps
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions. Re-validate the request gap (see Open questions).
+13. **Hardware validation**: re-validate the request gap (see Open questions). Done: minimum interval (250 ms default), chain verified to 6 dials (2026-11-06; no more dials available).
 14. Address open questions.
 15. Create configuration examples (show how easing works, show how threshold works etc.)
 16. Expand sources and make their descriptions better.

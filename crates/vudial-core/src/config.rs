@@ -13,8 +13,10 @@ use crate::error::{Invalid, Result};
 use crate::fs::write_atomic;
 
 pub const PORT_AUTO: &str = "auto";
-/// Placeholder until the hardware minimum is measured.
-pub const DEFAULT_MIN_INTERVAL_MS: u64 = 500;
+/// Measured 2026-11-06 with 6 dials: one 0x03 + 0x13 pass over all dials
+/// takes ~190 ms (~16 ms per set command), no replies lost down to 50 ms.
+/// 250 ms leaves headroom for 6 dials changing needle and backlight.
+pub const DEFAULT_MIN_INTERVAL_MS: u64 = 250;
 pub const DEFAULT_INTERVAL_MS: u64 = 1000;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -431,7 +433,7 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
         }
 
         let dial_cases: &[(&str, &str)] = &[
-            ("source = { kind = \"cpu\" }\ninterval_ms = 499", "interval_ms"),
+            ("source = { kind = \"cpu\" }\ninterval_ms = 249", "interval_ms"),
             ("source = { kind = \"disk\", mount = \"home\" }", "source.mount"),
             ("source = { kind = \"file\", path = \"value.txt\" }", "source.path"),
             ("source = { kind = \"net\", iface = \"\", direction = \"tx\" }", "source.iface"),
