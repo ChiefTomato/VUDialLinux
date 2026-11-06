@@ -34,8 +34,11 @@ pub const PROVISION_RESCAN_RETRIES: usize = 3;
 /// acknowledged OK by the hub but not executed by the dial; after 0.5 s they
 /// were (2026-11-05, dial 3). This doubles 0.5 s.
 pub const DEFAULT_EINK_SETTLE: Duration = Duration::from_secs(1);
-/// Pause after each image chunk, as in the reference.
-pub const DEFAULT_CHUNK_DELAY: Duration = Duration::from_millis(200);
+/// Pause after each image chunk. The reference uses 200 ms. On 2026-11-06
+/// (dial 5, one upload each) 0–200 ms with the 20 ms request gap all gave
+/// correct images; 0 ms delay with 0 ms gap lost a request. 50 ms keeps
+/// one step of margin (upload ~1.15 s instead of ~1.7 s).
+pub const DEFAULT_CHUNK_DELAY: Duration = Duration::from_millis(50);
 /// Image bytes per IMG_DATA request. The reference sends 1000 plus the dial
 /// index, which exceeds the 1000-byte request limit; this is the largest
 /// whole number of columns that fits beside the index byte (55 columns).
