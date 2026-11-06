@@ -204,6 +204,7 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - 2026-11-05, face cache + hold-back (two daemon runs, empty cache first): run 1 drew all 4 faces, all backlights correct incl. dial 3; run 2 logged "face unchanged, not redrawn" for all 4, no redraw, needles and backlights restored at once. Visually confirmed by the operator.
 - 2026-11-05, W backlight channel (TUI + daemon, operator varied `r,g,b,w`): the 4th value (W) made no visible difference in any combination, including W alone at 255 and W added to RGB. White and its brightness come from equal R, G, B only. Contradicts the step 4 note "backlight R/G/B/W ... visually confirmed" (2026-11-03), whose W value is not recorded. Hub replies to 0x13 are OK regardless; W is still sent as in the reference protocol.
 - 2026-11-03, step 7 (`cargo run -p vudial-core --example sources`): all sources opened and sampled 5x at 1 s: cpu, ram, disk `/`, file, net eno1/wlan0 rx/tx, 18 hwmon temperatures (nvme x2, k10temp, asusec, spd5118 x2, amdgpu, mt7921_phy0), AMD Radeon 610M (card0) load/memory/temp, NVIDIA RTX 4090 (NVML) load/memory/temp. `asusec T_Sensor` reads 0 °C (likely no probe attached; unverified).
+- 2026-11-06, step 12 install test: `cargo install --locked --path` for both binaries into `~/.cargo/bin`; udev rule already in `/etc/udev/rules.d/` (identical to `dist/`), ACL `user:andnyg:rw-` on `/dev/ttyUSB0`; unit installed to `~/.config/systemd/user/`, `enable --now`. Started with no config (config dir created, watched), 4 dials listed unconfigured; operator configured all 4 via TUI, each save applied only the changed dial. Timed sequence: `reload` (SIGHUP, "config reloaded"), `restart` (stop 0.14 s, 4 dials rediscovered in 1.3 s, all faces "unchanged, not redrawn"), `stop` (parked), `start` (restored, no redraw); `NRestarts=0`. Park, restore and no e-ink redraw visually confirmed by the operator. Service left enabled.
 
 ## Open questions
 - Minimum update interval clamp: determine from hardware tests (the reference uses a 0.5 s read timeout per set command).
@@ -215,6 +216,7 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - License.
 - Intermittent timeout on the first command after opening the port (seen twice on 2026-11-04; reproduced on 2026-11-05 right after replugging the hub, where both the rescan and its retry timed out). Likely the hub still starting up; exact settle time unknown. Handled by the reconnect loop (next attempt after 2 s succeeded).
 - Calibration via config (0x05/0x06) is sent by vudiald when set but untested on hardware; it is persistent on the dial.
+- Logging: a face upload is not logged (only "face unchanged, not redrawn"); add a "face redrawn" line.
 - Step 4 leftovers on hardware: full-chain test and SET_DIAL_PERC_MULTIPLE with more than 1 dial; calibration (0x05/0x06) and DIAL_POWER (0x0A) behaviour, incl. whether a rescan is needed after power-on.
 
 ## Project execution steps
@@ -223,4 +225,5 @@ All project execution steps are logged here. Once done, they are removed from th
 
 13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions. Re-validate the request gap (see Open questions).
 14. Address open questions.
-15. Expand sources and make their descriptions better
+15. Create configuration examples (show how easing works, show how threshold works etc.)
+16. Expand sources and make their descriptions better. Explicitly GPU temp is needed

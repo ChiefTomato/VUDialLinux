@@ -59,6 +59,23 @@ Keys: Enter edit dial, `x` remove dial config, `s` daemon settings, `p` provisio
 
 New, unprovisioned dials are registered only on request: `p` in the TUI while the daemon runs, or `vudiald --provision` while the daemon is stopped.
 
+## Upgrade
+
+From the repository root:
+
+```sh
+git pull
+cargo install --locked --path crates/vudiald
+cargo install --locked --path crates/vudial-tui
+systemctl --user restart vudiald
+```
+
+- The running daemon keeps the old binary until restarted. The restart parks the dials briefly; faces are not redrawn unless their content changed (face cache).
+- Restart `vudial-tui` if it is open.
+- If `dist/vudiald.service` changed: repeat the `install` step from section 3, then `systemctl --user daemon-reload` before the restart.
+- If `dist/70-vudial.rules` changed: repeat section 2.
+- Check `journalctl --user -u vudiald -n 50` afterwards. Unknown config keys are errors: if the new version rejects the config, the daemon exits and is restarted every 2 s until the config is fixed.
+
 ## Files
 
 | Path | Content |
