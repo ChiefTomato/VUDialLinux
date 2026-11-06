@@ -10,6 +10,9 @@ use crate::transport::Transport;
 #[derive(Debug, Clone)]
 enum Input {
     Line(Vec<u8>),
+    /// Status reply; its command code is taken from the request it
+    /// answers, as the hub echoes it.
+    Status(u16),
     Timeout,
 }
 
@@ -42,12 +45,9 @@ impl MockTransport {
     }
 
     /// Append a status reply (4-byte code, as the hub sends) to the reply for
-    /// the next unanswered request.
+    /// the next unanswered request. The reply echoes that request's command.
     pub fn reply_status(&mut self, status: Status) -> &mut Self {
-        let code = u32::from(u16::from(status)).to_be_bytes().to_vec();
-        let mut line = Frame { cmd: 0, data_type: 0x05, data: code }.encode().unwrap();
-        line[0] = crate::protocol::RESPONSE_START;
-        self.reply_line(&line);
+        self.next_reply.push(Input::Status(u16::from(status)));
         self.end_reply()
     }
 
@@ -88,7 +88,11 @@ impl Transport for MockTransport {
         self.written.push(bytes.to_vec());
         self.end_reply();
         if let Some(reply) = self.replies.pop_front() {
-            self.pending.extend(reply);
+            let cmd = request_cmd(bytes);
+            self.pending.extend(reply.into_iter().map(|i| match i {
+                Input::Status(code) => Input::Line(status_line(cmd, code)),
+                other => other,
+            }));
         }
         Ok(())
     }
@@ -96,7 +100,23 @@ impl Transport for MockTransport {
     fn read_line(&mut self, _timeout: Duration) -> Result<Vec<u8>> {
         match self.pending.pop_front() {
             Some(Input::Line(line)) => Ok(line),
+            Some(Input::Status(code)) => Ok(status_line(0, code)),
             Some(Input::Timeout) | None => Err(Error::Timeout),
         }
     }
+}
+
+/// Command code of an encoded request line (`>` CC ...), 0 if unparsable.
+fn request_cmd(line: &[u8]) -> u8 {
+    line.get(1..3)
+        .and_then(|h| std::str::from_utf8(h).ok())
+        .and_then(|h| u8::from_str_radix(h, 16).ok())
+        .unwrap_or(0)
+}
+
+fn status_line(cmd: u8, code: u16) -> Vec<u8> {
+    let data = u32::from(code).to_be_bytes().to_vec();
+    let mut line = Frame { cmd, data_type: 0x05, data }.encode().unwrap();
+    line[0] = crate::protocol::RESPONSE_START;
+    line
 }

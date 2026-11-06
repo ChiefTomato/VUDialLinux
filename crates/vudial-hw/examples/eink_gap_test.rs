@@ -5,9 +5,9 @@
 //! inspection. Reports reply errors and upload time per trial. Overwrites
 //! the dial's face; no needle or backlight commands.
 //!
-//! Usage: cargo run -p vudial-hw --example eink_gap_test -- [INDEX [HOLD_S]]
+//! Usage: cargo run -p vudial-hw --example eink_gap_test -- [INDEX [HOLD_S [TRIALS]]]
 //!
-//! INDEX defaults to 5, HOLD_S to 10.
+//! INDEX defaults to 5, HOLD_S to 10, TRIALS (first N of the table) to 8.
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -66,6 +66,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let index: u8 = args.next().map(|s| s.parse()).transpose()?.unwrap_or(5);
     let hold = Duration::from_secs(args.next().map(|s| s.parse()).transpose()?.unwrap_or(10));
+    let count: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(TRIALS.len());
 
     let Some(path) = SerialTransport::find()?.into_iter().next() else {
         return Err("no hub with VID 0403 / PID 6015 attached".into());
@@ -79,7 +80,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("dial {index}: uid {}; hold {} s", hub.device_uid(index)?, hold.as_secs());
 
-    for (n, &(gap, delay)) in TRIALS.iter().enumerate() {
+    for (n, &(gap, delay)) in TRIALS.iter().take(count).enumerate() {
         let trial = n + 1;
         let packed = eink::pack(&pattern(trial as u32))?;
         let mut h = Hub::new(hub.into_inner())

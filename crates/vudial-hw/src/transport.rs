@@ -19,7 +19,9 @@ pub trait Transport {
 
 /// Send `request` and wait up to `timeout` for the response.
 ///
-/// Stale input is drained first. Lines that do not start with `<` are skipped.
+/// Stale input is drained first. Lines that do not start with `<` are skipped,
+/// as are responses whose command code differs from the request's (the hub
+/// echoes it), so a late reply to another command is not taken for this one.
 /// A status reply other than OK becomes [`Error::Status`].
 pub fn transact<T: Transport + ?Sized>(
     transport: &mut T,
@@ -41,6 +43,9 @@ pub fn transact<T: Transport + ?Sized>(
             continue;
         }
         let frame = Frame::decode(&line)?;
+        if frame.cmd != request.cmd {
+            continue;
+        }
         return match frame.status() {
             Some(Ok(Status::Ok)) | None => Ok(frame),
             Some(Ok(status)) => Err(Error::Status(status)),
@@ -95,6 +100,31 @@ mod tests {
         m.reply_line(b"\r\n");
         m.reply_status(Status::Ok);
         transact(&mut m, &rescan(), T).unwrap();
+    }
+
+    #[test]
+    fn skips_reply_to_other_command() {
+        let mut m = MockTransport::new();
+        m.reply_line(b"<070300020101\r\n"); // late device-map reply
+        m.reply_line(b"<0B020001AA\r\n");
+        let req = Frame::new(Command::GetDeviceUid, DataType::SingleValue, vec![0]);
+        let f = transact(&mut m, &req, T).unwrap();
+        assert_eq!((f.cmd, f.data.as_slice()), (0x0B, &[0xAA][..]));
+    }
+
+    #[test]
+    fn only_other_command_replies_is_timeout() {
+        let mut m = MockTransport::new();
+        m.reply_line(b"<0B020001AA\r\n");
+        assert!(matches!(transact(&mut m, &rescan(), T), Err(Error::Timeout)));
+    }
+
+    #[test]
+    fn status_reply_echoes_command() {
+        let mut m = MockTransport::new();
+        m.reply_status(Status::Ok);
+        let f = transact(&mut m, &rescan(), T).unwrap();
+        assert_eq!(f.cmd, 0x0C);
     }
 
     #[test]
