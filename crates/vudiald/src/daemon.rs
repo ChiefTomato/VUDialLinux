@@ -31,6 +31,9 @@ pub type Faces = Rc<RefCell<FaceCache>>;
 pub const RESEND_INTERVAL: Duration = Duration::from_secs(30);
 /// Consecutive request timeouts that end a session.
 pub const MAX_TIMEOUTS: u32 = 3;
+/// Attempts per park command at shutdown. One 0x13 at shutdown got no
+/// reply and left a backlight on (2026-11-06).
+pub const PARK_ATTEMPTS: u32 = 3;
 /// Pause between connection attempts.
 pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 /// Interval of the device-map check that detects a silent hub or a changed
@@ -454,12 +457,51 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// Park every online dial. Errors other than I/O are logged.
+    /// Park every online dial, retrying each command up to
+    /// [`PARK_ATTEMPTS`] times. Errors other than I/O are logged. Stops
+    /// early if a command times out on every attempt (hub not responding).
     pub fn shutdown(&mut self) -> Result<()> {
         for (index, _) in self.bus.clone() {
-            self.park(index)?;
+            if !self.park_retry(index)? {
+                eprintln!("shutdown: hub not responding, remaining dials not parked");
+                break;
+            }
         }
         Ok(())
+    }
+
+    /// Park with retries. Returns false if a command timed out on every
+    /// attempt.
+    fn park_retry(&mut self, index: u8) -> Result<bool> {
+        for what in ["zero needle", "backlight off"] {
+            let mut last = None;
+            let mut all_timeouts = true;
+            for _ in 0..PARK_ATTEMPTS {
+                let r = if what == "zero needle" {
+                    self.hub.set_percent(index, 0)
+                } else {
+                    self.hub.set_backlight(index, Rgbw::OFF)
+                };
+                match r {
+                    Ok(()) => {
+                        last = None;
+                        break;
+                    }
+                    Err(e @ HwError::Io(_)) => return Err(Fatal(e)),
+                    Err(e) => {
+                        all_timeouts &= matches!(e, HwError::Timeout);
+                        last = Some(e);
+                    }
+                }
+            }
+            if let Some(e) = last {
+                eprintln!("dial {index}: {what}: {e} ({PARK_ATTEMPTS} attempts)");
+                if all_timeouts {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -903,6 +945,35 @@ mod tests {
         let mut d = start(m, Config::default(), now);
         d.shutdown().unwrap();
         assert_eq!(sent(&d), [needle(0, 0), light(0, 0), needle(1, 0), light(1, 0)]);
+    }
+
+    #[test]
+    fn shutdown_retries_lost_park_command() {
+        let mut m = discovery();
+        ok(&mut m, 1); // dial 0 needle
+        m.reply_timeout(); // dial 0 backlight lost
+        m.reply_status(HwStatus::Busy); // retry: error status
+        ok(&mut m, 3); // retry ok, dial 1 needle + backlight
+        let now = Instant::now();
+        let mut d = start(m, Config::default(), now);
+        d.shutdown().unwrap();
+        assert_eq!(
+            sent(&d),
+            [needle(0, 0), light(0, 0), light(0, 0), light(0, 0), needle(1, 0), light(1, 0)]
+        );
+    }
+
+    #[test]
+    fn shutdown_stops_when_hub_silent() {
+        let mut m = discovery();
+        for _ in 0..PARK_ATTEMPTS {
+            m.reply_timeout();
+        }
+        let now = Instant::now();
+        let mut d = start(m, Config::default(), now);
+        d.shutdown().unwrap();
+        // Dial 0 needle tried PARK_ATTEMPTS times; dial 1 not tried.
+        assert_eq!(sent(&d), vec![needle(0, 0); PARK_ATTEMPTS as usize]);
     }
 
     /// Connector handing out queued mocks; errors when the queue is empty.

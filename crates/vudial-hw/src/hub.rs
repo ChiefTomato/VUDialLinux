@@ -10,10 +10,11 @@ use crate::transport::{Transport, transact};
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_PERCENT: u8 = 100;
 /// Minimum pause between the end of one request and the start of the next.
-/// Without a pause the hub silently drops the third back-to-back info
-/// request relayed to a dial; 50 ms was loss-free in testing (2026-11-04),
-/// this doubles it. Skipped between two [`gap_free`] commands.
-pub const DEFAULT_REQUEST_GAP: Duration = Duration::from_millis(100);
+/// Without a pause the hub silently drops back-to-back info requests
+/// (2026-11-06, 6 dials: 59/360 lost at 0 ms). 10–50 ms were loss-free
+/// (1800 requests); this doubles 10 ms. Skipped between two [`gap_free`]
+/// commands.
+pub const DEFAULT_REQUEST_GAP: Duration = Duration::from_millis(20);
 
 /// Commands verified loss-free back-to-back with no gap on 4 dials
 /// (2026-11-05, 850 requests). All other commands keep the request gap.
