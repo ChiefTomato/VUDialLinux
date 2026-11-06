@@ -186,7 +186,7 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - Implemented: `Hub::provision_all` (vudial-hw), `Session::provision` / `Daemon::{start_provision, run_provision}` (vudiald), `ProvisionRequest`, `ProvisionStatus` (vudial-core `status.rs`), `fs::provision_request_path`.
 - Rejected alternatives: a config flag (a one-shot request stored in persistent config, ambiguous on restart) and a CLI only (requires stopping the service).
 - The 100-round cap is arbitrary (chain limit verified to 6 only). Provisioning persisted across a hub power cycle (2026-11-06), so no re-provisioning after power-up is needed.
-- Operating rule: connect and provision one new dial at a time, then probe (map + UIDs). With 2 new dials attached, one request assigned them slots already in use (2026-11-06).
+- Operating rule: connect and provision one new dial at a time, then probe (map + UIDs). With 2 new dials attached, one request assigned them slots already in use (2026-11-06). The vendor FAQ gives the same symptom ("dials show the same data", a first-time provisioning issue) and fix: start with only the hub, connect and search one dial at a time (https://vudials.com/).
 - Planned (not implemented): after each provisioning round, check that the number of online slots grew by the number of added UIDs; otherwise report state `failed` with "address collision" instead of `done`. The 2026-11-06 round reported `done` with 2 added while the map stayed at 4 slots.
 
 ## Hardware test log
@@ -229,4 +229,4 @@ All project execution steps are logged here. Once done, they are removed from th
 13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions. Re-validate the request gap (see Open questions).
 14. Address open questions.
 15. Create configuration examples (show how easing works, show how threshold works etc.)
-16. Expand sources and make their descriptions better. Explicitly GPU temp is needed
+16. Expand sources and make their descriptions better.
