@@ -64,7 +64,7 @@ Derived from the VU-Server source. The reference repo has no license detected by
 | Update rate | Per-dial interval, clamped | Minimum clamp (value TBD after hardware tests); skip write when value unchanged. |
 | HW features v1 | Calibration, easing, hot-plug | Reconnect and rescan on hub disconnect. |
 | Shutdown | Zero needle, backlight off | On SIGTERM/SIGINT and clean exit. |
-| Service | systemd user service | Serial access via udev rule `dist/70-vudial.rules` (uaccess, installed to `/etc/udev/rules.d/`). Matches all FTDI 0403:6015 devices. |
+| Service | systemd user service | `dist/vudiald.service`: `ExecStart=%h/.cargo/bin/vudiald`, `Restart=on-failure`, `RestartSec=2`, `ExecReload` = SIGHUP, `NoNewPrivileges=yes`, `WantedBy=default.target`. `PrivateTmp=` not used: in user services it implicitly enables `PrivateUsers=` and the daemon does not use /tmp. Serial access via udev rule `dist/70-vudial.rules` (uaccess, installed to `/etc/udev/rules.d/`). Matches all FTDI 0403:6015 devices. Install steps in `README.md`. |
 | Distribution | `cargo install` | |
 | Testing | Transport trait + mock hub | Unit tests for framing and commands; manual tests on real hardware (more than 4 dials available). |
 | License | Undecided | |
@@ -221,7 +221,6 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-12. **Packaging**: systemd user unit, udev rule, README install steps for `cargo install`.
 13. **Hardware validation**: determine the minimum interval clamp and chain limit, then update Open questions. Re-validate the request gap (see Open questions).
 14. Address open questions.
 15. Expand sources and make their descriptions better
