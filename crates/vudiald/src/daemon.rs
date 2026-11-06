@@ -44,6 +44,18 @@ pub const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// the real chain limit is unverified.
 pub const MAX_PROVISION_ROUNDS: usize = 100;
 
+/// Error for dials that were on the bus before provisioning and are gone
+/// after it. With 2 new dials attached, one request gave them addresses of
+/// existing dials, which then dropped off the bus (2026-11-06).
+pub fn collision_error(lost: &[String]) -> String {
+    format!(
+        "address collision suspected: {} no longer on the bus after provisioning; \
+         disconnect the new dials, provision with only the previous chain, \
+         then add one dial at a time",
+        lost.join(", ")
+    )
+}
+
 /// A hub error that ends the session: the port is unusable.
 #[derive(Debug)]
 pub struct Fatal(pub HwError);
@@ -341,21 +353,19 @@ impl<T: Transport> Session<T> {
     }
 
     /// Register unprovisioned dials, then rediscover and re-apply the
-    /// config. Returns the UIDs that were not on the bus before. Any hub
-    /// error ends the session.
-    pub fn provision(&mut self, now: Instant) -> Result<Vec<String>> {
+    /// config. Returns the UIDs that were not on the bus before (added) and
+    /// those that were but are gone (lost). Any hub error ends the session.
+    pub fn provision(&mut self, now: Instant) -> Result<(Vec<String>, Vec<String>)> {
         let before: Vec<String> = self.bus.iter().map(|(_, u)| u.clone()).collect();
         self.hub
             .provision_all(self.provision_settle, MAX_PROVISION_ROUNDS)
             .map_err(Fatal)?;
         self.discover()?;
         self.apply_config(self.config.clone(), now)?;
-        Ok(self
-            .bus
-            .iter()
-            .filter(|(_, u)| !before.contains(u))
-            .map(|(_, u)| u.clone())
-            .collect())
+        let after: Vec<String> = self.bus.iter().map(|(_, u)| u.clone()).collect();
+        let added = after.iter().filter(|u| !before.contains(u)).cloned().collect();
+        let lost = before.into_iter().filter(|u| !after.contains(u)).collect();
+        Ok((added, lost))
     }
 
     /// Read the device map. Detects a hub that stopped answering while no
@@ -668,10 +678,16 @@ impl<T: Transport> Daemon<T> {
                 None => Err(Fatal(HwError::Io(std::io::ErrorKind::NotConnected.into()))),
             };
             match r {
-                Ok(added) => {
+                Ok((added, lost)) => {
                     eprintln!("provisioning request {}: added {added:?}", p.id);
-                    p.state = ProvisionState::Done;
                     p.added = added;
+                    if lost.is_empty() {
+                        p.state = ProvisionState::Done;
+                    } else {
+                        p.error = collision_error(&lost);
+                        eprintln!("provisioning request {}: failed: {}", p.id, p.error);
+                        p.state = ProvisionState::Failed;
+                    }
                 }
                 Err(e) => {
                     eprintln!("provisioning request {}: failed: {e}", p.id);
@@ -1098,6 +1114,30 @@ mod tests {
         let p = s.provision.unwrap();
         assert_eq!((p.id, p.state, p.added), (9, ProvisionState::Done, vec!["CC".to_string()]));
         assert_eq!(s.dials.len(), 3);
+        assert!(d.connected());
+    }
+
+    #[test]
+    fn provision_reports_lost_dial_as_collision() {
+        let mut m = discovery(); // AA, BB on 0, 1
+        m.reply_line(b"<070300020101\r\n").end_reply(); // before: [0, 1]
+        ok(&mut m, 2); // provision, rescan
+        m.reply_line(b"<070300020101\r\n").end_reply(); // no growth: stop
+        m.reply_status(HwStatus::Ok); // discover: rescan
+        m.reply_line(b"<070300020101\r\n").end_reply();
+        m.reply_line(b"<0B020001AA\r\n").end_reply();
+        m.reply_line(b"<0B020001CC\r\n").end_reply(); // slot 1 now answers as CC
+        let (connect, _) = connector(vec![m]);
+        let now = Instant::now();
+        let mut d = Daemon::new(Config::default(), connect, FaceCache::in_memory(), now);
+        d.tick(now);
+        d.session.as_mut().unwrap().provision_settle = Duration::ZERO;
+
+        d.start_provision(5);
+        d.run_provision(now);
+        let p = d.status(0).provision.unwrap();
+        assert_eq!((p.state, p.added), (ProvisionState::Failed, vec!["CC".to_string()]));
+        assert!(p.error.starts_with("address collision suspected: BB "), "{}", p.error);
         assert!(d.connected());
     }
 

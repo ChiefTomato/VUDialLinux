@@ -187,7 +187,7 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - Rejected alternatives: a config flag (a one-shot request stored in persistent config, ambiguous on restart) and a CLI only (requires stopping the service).
 - The 100-round cap is arbitrary (chain limit verified to 6 only). Provisioning persisted across a hub power cycle (2026-11-06), so no re-provisioning after power-up is needed.
 - Operating rule: connect and provision one new dial at a time, then probe (map + UIDs). With 2 new dials attached, one request assigned them slots already in use (2026-11-06). The vendor FAQ gives the same symptom ("dials show the same data", a first-time provisioning issue) and fix: start with only the hub, connect and search one dial at a time (https://vudials.com/).
-- Planned (not implemented): after each provisioning round, check that the number of online slots grew by the number of added UIDs; otherwise report state `failed` with "address collision" instead of `done`. The 2026-11-06 round reported `done` with 2 added while the map stayed at 4 slots.
+- Collision check (implemented): after provisioning, UIDs that were on the bus before and are gone after rediscovery are reported as lost; the request ends `failed` with "address collision suspected: <UIDs> ..." and the added UIDs, the session stays open. `vudiald --provision` prints the same and exits 1. A dial unplugged during provisioning gives the same report. The 2026-11-06 round (`done`, 2 added, 2 existing dials gone) would now be `failed`.
 
 ## Hardware test log
 

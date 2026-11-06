@@ -104,13 +104,19 @@ fn provision_once(config: &Config) -> Result<(), BoxError> {
         daemon::MAX_PROVISION_ROUNDS,
     )?;
     let mut added = 0;
+    let mut after = Vec::new();
     for i in online {
         let uid = hub.device_uid(i)?;
         let new = !before.contains(&uid);
         added += usize::from(new);
         println!("dial {i}: {uid}{}", if new { " (new)" } else { "" });
+        after.push(uid);
     }
     println!("added: {added}");
+    let lost: Vec<String> = before.into_iter().filter(|u| !after.contains(u)).collect();
+    if !lost.is_empty() {
+        return Err(daemon::collision_error(&lost).into());
+    }
     Ok(())
 }
 
