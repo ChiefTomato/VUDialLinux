@@ -20,15 +20,9 @@ pub struct Pressure {
 
 impl Pressure {
     pub fn new(proc: &Path, resource: PressureResource, scope: PressureScope, window: u32) -> Result<Self> {
-        let file = match resource {
-            PressureResource::Cpu => "cpu",
-            PressureResource::Memory => "memory",
-            PressureResource::Io => "io",
-        };
-        let scope = match scope {
-            PressureScope::Some => "some",
-            PressureScope::Full => "full",
-        };
+        // File and line names are the config names: /proc/pressure/<resource>,
+        // lines "some" / "full".
+        let (file, scope) = (resource.name(), scope.name());
         let mut p = Pressure { path: proc.join("pressure").join(file), scope, key: format!("avg{window}") };
         p.sample()?;
         Ok(p)

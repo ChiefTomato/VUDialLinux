@@ -263,17 +263,17 @@ impl SourceFields {
             kind: "cpu",
             mount: "/".into(),
             iface: String::new(),
-            dir: "rx",
+            dir: NetDirection::Rx.name(),
             sensor: String::new(),
-            vendor: "nvidia",
+            vendor: GpuVendor::Nvidia.name(),
             index: 0,
-            metric: "load",
+            metric: GpuMetric::Load.name(),
             path: String::new(),
-            resource: "cpu",
-            scope: "some",
+            resource: PressureResource::Cpu.name(),
+            scope: PressureScope::Some.name(),
             window: 10,
             device: String::new(),
-            io_metric: "read",
+            io_metric: DiskIoMetric::Read.name(),
         };
         match source {
             Source::Cpu {} => f.kind = "cpu",
@@ -281,15 +281,8 @@ impl SourceFields {
             Source::Swap {} => f.kind = "swap",
             Source::Pressure { resource, scope, window } => {
                 f.kind = "pressure";
-                f.resource = match resource {
-                    PressureResource::Cpu => "cpu",
-                    PressureResource::Memory => "memory",
-                    PressureResource::Io => "io",
-                };
-                f.scope = match scope {
-                    PressureScope::Some => "some",
-                    PressureScope::Full => "full",
-                };
+                f.resource = resource.name();
+                f.scope = scope.name();
                 f.window = *window;
             }
             Source::Disk { mount } => {
@@ -299,19 +292,12 @@ impl SourceFields {
             Source::Diskio { device, metric } => {
                 f.kind = "diskio";
                 f.device = device.clone();
-                f.io_metric = match metric {
-                    DiskIoMetric::Read => "read",
-                    DiskIoMetric::Write => "write",
-                    DiskIoMetric::Busy => "busy",
-                };
+                f.io_metric = metric.name();
             }
             Source::Net { iface, direction } => {
                 f.kind = "net";
                 f.iface = iface.clone();
-                f.dir = match direction {
-                    NetDirection::Rx => "rx",
-                    NetDirection::Tx => "tx",
-                };
+                f.dir = direction.name();
             }
             Source::Temp { sensor } => (f.kind, f.sensor) = ("temp", sensor.clone()),
             Source::Fan { sensor } => (f.kind, f.sensor) = ("fan", sensor.clone()),
@@ -320,18 +306,9 @@ impl SourceFields {
             Source::Current { sensor } => (f.kind, f.sensor) = ("current", sensor.clone()),
             Source::Gpu { vendor, index, metric } => {
                 f.kind = "gpu";
-                f.vendor = match vendor {
-                    GpuVendor::Nvidia => "nvidia",
-                    GpuVendor::Amd => "amd",
-                };
+                f.vendor = vendor.name();
                 f.index = *index;
-                f.metric = match metric {
-                    GpuMetric::Load => "load",
-                    GpuMetric::Memory => "memory",
-                    GpuMetric::Temp => "temp",
-                    GpuMetric::Power => "power",
-                    GpuMetric::Fan => "fan",
-                };
+                f.metric = metric.name();
             }
             Source::File { path } => {
                 f.kind = "file";
@@ -491,9 +468,9 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
              At least the daemon's min interval. Shorter = more responsive, more bus time.",
         ),
         Field::choice("source", "Source", src.kind, &SOURCES.iter().map(|(k, _)| *k).collect::<Vec<_>>(), "Left/Right: data source."),
-        Field::choice("resource", "Resource", src.resource, &["cpu", "memory", "io"], "Resource whose stall time is shown.")
+        Field::choice("resource", "Resource", src.resource, PressureResource::NAMES, "Resource whose stall time is shown.")
             .when("source", &["pressure"]),
-        Field::choice("scope", "Scope", src.scope, &["some", "full"], "some = at least one task stalled; full = all non-idle tasks stalled (not for cpu).")
+        Field::choice("scope", "Scope", src.scope, PressureScope::NAMES, "some = at least one task stalled; full = all non-idle tasks stalled (not for cpu).")
             .when("source", &["pressure"]),
         Field::choice("window", "Window (s)", &src.window.to_string(), &["10", "60", "300"], "Averaging window in seconds; longer = smoother.")
             .when("source", &["pressure"]),
@@ -501,20 +478,20 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
         Field::text("device", "Block device", src.device.clone(), "Device name in /sys/block, e.g. nvme0n1 or sda; Left/Right: devices found.")
             .suggest(s.block_devices.clone())
             .when("source", &["diskio"]),
-        Field::choice("io_metric", "I/O metric", src.io_metric, &["read", "write", "busy"], "read/write = bytes/s; busy = % of time with I/O in flight.")
+        Field::choice("io_metric", "I/O metric", src.io_metric, DiskIoMetric::NAMES, "read/write = bytes/s; busy = % of time with I/O in flight.")
             .when("source", &["diskio"]),
         Field::text("iface", "Interface", src.iface.clone(), "Network interface; Left/Right: interfaces found in /sys/class/net.")
             .suggest(s.ifaces.clone())
             .when("source", &["net"]),
-        Field::choice("direction", "Direction", src.dir, &["rx", "tx"], "rx = received, tx = sent; value in bytes/s.").when("source", &["net"]),
+        Field::choice("direction", "Direction", src.dir, NetDirection::NAMES, "rx = received, tx = sent; value in bytes/s.").when("source", &["net"]),
         sensor_field("sensor", &src, s.sensors.clone(), "temp"),
         sensor_field("fan_sensor", &src, s.fans.clone(), "fan"),
         sensor_field("power_sensor", &src, s.power.clone(), "power"),
         sensor_field("voltage_sensor", &src, s.voltage.clone(), "voltage"),
         sensor_field("current_sensor", &src, s.current.clone(), "current"),
-        Field::choice("vendor", "GPU vendor", src.vendor, &["nvidia", "amd"], "Left/Right: GPU vendor.").when("source", &["gpu"]),
+        Field::choice("vendor", "GPU vendor", src.vendor, GpuVendor::NAMES, "Left/Right: GPU vendor.").when("source", &["gpu"]),
         Field::text("gpu_index", "GPU index", src.index.to_string(), "NVML device index, or Nth amdgpu card.").when("source", &["gpu"]),
-        Field::choice("metric", "GPU metric", src.metric, &["load", "memory", "temp", "power", "fan"],
+        Field::choice("metric", "GPU metric", src.metric, GpuMetric::NAMES,
             "load %, memory used %, temp °C, power W, fan (RPM on AMD, % of max on NVIDIA).").when("source", &["gpu"]),
         Field::text("path", "File path", src.path.clone(), "Absolute path of a file or FIFO holding a number.").when("source", &["file"]),
         Field::text(
@@ -639,22 +616,14 @@ pub fn to_source(form: &Form) -> Result<Source, String> {
         "ram" => Source::Ram {},
         "swap" => Source::Swap {},
         "pressure" => Source::Pressure {
-            resource: match g("resource") {
-                "memory" => PressureResource::Memory,
-                "io" => PressureResource::Io,
-                _ => PressureResource::Cpu,
-            },
-            scope: if g("scope") == "full" { PressureScope::Full } else { PressureScope::Some },
+            resource: g("resource").parse()?,
+            scope: g("scope").parse()?,
             window: parse("Window", g("window"))?,
         },
         "disk" => Source::Disk { mount: PathBuf::from(non_empty("Mount point", g("mount"))?) },
         "diskio" => Source::Diskio {
             device: non_empty("Block device", g("device"))?,
-            metric: match g("io_metric") {
-                "write" => DiskIoMetric::Write,
-                "busy" => DiskIoMetric::Busy,
-                _ => DiskIoMetric::Read,
-            },
+            metric: g("io_metric").parse()?,
         },
         "fan" => Source::Fan { sensor: non_empty("Sensor", g("fan_sensor"))? },
         "power" => Source::Power { sensor: non_empty("Sensor", g("power_sensor"))? },
@@ -662,19 +631,13 @@ pub fn to_source(form: &Form) -> Result<Source, String> {
         "current" => Source::Current { sensor: non_empty("Sensor", g("current_sensor"))? },
         "net" => Source::Net {
             iface: non_empty("Interface", g("iface"))?,
-            direction: if g("direction") == "tx" { NetDirection::Tx } else { NetDirection::Rx },
+            direction: g("direction").parse()?,
         },
         "temp" => Source::Temp { sensor: non_empty("Sensor", g("sensor"))? },
         "gpu" => Source::Gpu {
-            vendor: if g("vendor") == "amd" { GpuVendor::Amd } else { GpuVendor::Nvidia },
+            vendor: g("vendor").parse()?,
             index: parse("GPU index", g("gpu_index"))?,
-            metric: match g("metric") {
-                "memory" => GpuMetric::Memory,
-                "temp" => GpuMetric::Temp,
-                "power" => GpuMetric::Power,
-                "fan" => GpuMetric::Fan,
-                _ => GpuMetric::Load,
-            },
+            metric: g("metric").parse()?,
         },
         "file" => Source::File { path: PathBuf::from(non_empty("File path", g("path"))?) },
         other => return Err(format!("Source: unknown {other:?}")),
@@ -749,17 +712,17 @@ pub fn describe(source: &Source) -> String {
         Source::Ram {} => "ram".into(),
         Source::Swap {} => "swap".into(),
         Source::Pressure { resource, scope, window } => {
-            format!("pressure {resource:?} {scope:?} {window}s").to_lowercase()
+            format!("pressure {} {} {window}s", resource.name(), scope.name())
         }
         Source::Disk { mount } => format!("disk {}", mount.display()),
-        Source::Diskio { device, metric } => format!("diskio {device} {}", format!("{metric:?}").to_lowercase()),
-        Source::Net { iface, direction } => format!("net {iface} {direction:?}").to_lowercase(),
+        Source::Diskio { device, metric } => format!("diskio {device} {}", metric.name()),
+        Source::Net { iface, direction } => format!("net {iface} {}", direction.name()),
         Source::Temp { sensor } => format!("temp {sensor}"),
         Source::Fan { sensor } => format!("fan {sensor}"),
         Source::Power { sensor } => format!("power {sensor}"),
         Source::Voltage { sensor } => format!("voltage {sensor}"),
         Source::Current { sensor } => format!("current {sensor}"),
-        Source::Gpu { vendor, index, metric } => format!("gpu {vendor:?} {index} {metric:?}").to_lowercase(),
+        Source::Gpu { vendor, index, metric } => format!("gpu {} {index} {}", vendor.name(), metric.name()),
         Source::File { path } => format!("file {}", path.display()),
     }
 }
@@ -899,6 +862,26 @@ mod tests {
         f.move_cursor(1);
         assert_eq!(f.current().key, "resource");
         assert_eq!(f.help(), f.current().help);
+    }
+
+    #[test]
+    fn unknown_option_names_are_errors() {
+        let mut f = dial_form(&DialConfig::new(Source::Gpu { vendor: GpuVendor::Amd, index: 0, metric: GpuMetric::Fan }), &Suggestions::default());
+        f.set("metric", "clock");
+        assert_eq!(to_source(&f).unwrap_err(), "GPU metric: unknown \"clock\"");
+        f.set("metric", "fan");
+        f.set("vendor", "intel");
+        assert_eq!(to_source(&f).unwrap_err(), "GPU vendor: unknown \"intel\"");
+    }
+
+    #[test]
+    fn describe_keeps_parameter_case() {
+        let net = Source::Net { iface: "enP1s0".into(), direction: NetDirection::Tx };
+        assert_eq!(describe(&net), "net enP1s0 tx");
+        let p = Source::Pressure { resource: PressureResource::Io, scope: PressureScope::Full, window: 60 };
+        assert_eq!(describe(&p), "pressure io full 60s");
+        let g = Source::Gpu { vendor: GpuVendor::Nvidia, index: 1, metric: GpuMetric::Power };
+        assert_eq!(describe(&g), "gpu nvidia 1 power");
     }
 
     #[test]

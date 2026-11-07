@@ -144,6 +144,43 @@ pub enum NetDirection {
     Tx,
 }
 
+/// Names of an option enum as written in the config (same as serde's
+/// `rename_all = "lowercase"`): `NAMES`, `ALL`, `name()` and `FromStr`.
+macro_rules! option_names {
+    ($ty:ident, $what:literal, { $($v:ident => $n:literal),+ $(,)? }) => {
+        impl $ty {
+            pub const ALL: &'static [$ty] = &[$($ty::$v),+];
+            pub const NAMES: &'static [&'static str] = &[$($n),+];
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $($ty::$v => $n),+
+                }
+            }
+        }
+
+        impl std::str::FromStr for $ty {
+            type Err = String;
+
+            fn from_str(s: &str) -> std::result::Result<Self, String> {
+                match s {
+                    $($n => Ok($ty::$v),)+
+                    _ => Err(format!("{}: unknown {s:?}", $what)),
+                }
+            }
+        }
+    };
+}
+
+option_names!(NetDirection, "direction", { Rx => "rx", Tx => "tx" });
+option_names!(GpuVendor, "GPU vendor", { Nvidia => "nvidia", Amd => "amd" });
+option_names!(GpuMetric, "GPU metric", {
+    Load => "load", Memory => "memory", Temp => "temp", Power => "power", Fan => "fan",
+});
+option_names!(PressureResource, "resource", { Cpu => "cpu", Memory => "memory", Io => "io" });
+option_names!(PressureScope, "scope", { Some => "some", Full => "full" });
+option_names!(DiskIoMetric, "I/O metric", { Read => "read", Write => "write", Busy => "busy" });
+
 pub const PRESSURE_WINDOWS: [u32; 3] = [10, 60, 300];
 
 fn default_pressure_window() -> u32 {
@@ -536,6 +573,33 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
 
         let migrated = Config::parse(FULL).unwrap().to_toml().unwrap();
         assert!(migrated.contains("zones") && !migrated.contains("thresholds"), "{migrated}");
+    }
+
+    #[test]
+    fn option_names_match_serde() {
+        #[derive(Serialize)]
+        struct W<T> {
+            v: T,
+        }
+        fn check<T: Serialize + Copy + std::str::FromStr<Err = String> + PartialEq + std::fmt::Debug>(
+            all: &[T],
+            names: &[&str],
+            name: impl Fn(T) -> &'static str,
+        ) {
+            assert_eq!(all.len(), names.len());
+            for (v, n) in all.iter().zip(names) {
+                assert_eq!(toml::to_string(&W { v: *v }).unwrap(), format!("v = \"{n}\"\n"));
+                assert_eq!(name(*v), *n);
+                assert_eq!(n.parse::<T>().unwrap(), *v);
+            }
+            assert!("nope".parse::<T>().unwrap_err().ends_with("unknown \"nope\""));
+        }
+        check(NetDirection::ALL, NetDirection::NAMES, NetDirection::name);
+        check(GpuVendor::ALL, GpuVendor::NAMES, GpuVendor::name);
+        check(GpuMetric::ALL, GpuMetric::NAMES, GpuMetric::name);
+        check(PressureResource::ALL, PressureResource::NAMES, PressureResource::name);
+        check(PressureScope::ALL, PressureScope::NAMES, PressureScope::name);
+        check(DiskIoMetric::ALL, DiskIoMetric::NAMES, DiskIoMetric::name);
     }
 
     #[test]
