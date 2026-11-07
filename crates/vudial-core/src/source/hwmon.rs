@@ -100,6 +100,11 @@ pub(super) fn channel_file(dev: &Path, channel: Channel, n: u32) -> Option<PathB
 /// Sensors of every channel in one pass over the hwmon devices, as
 /// `(channel, identifier, value file)`, in hwmon number order per chip.
 pub fn all_sensors(sys: &Path) -> Vec<(Channel, String, PathBuf)> {
+    scan(sys, &Channel::ALL)
+}
+
+/// One pass over the hwmon devices, reading only `channels`.
+fn scan(sys: &Path, channels: &[Channel]) -> Vec<(Channel, String, PathBuf)> {
     let mut seen: HashMap<String, u32> = HashMap::new();
     let mut out = Vec::new();
     for (_, dev) in numbered(&sys.join("class/hwmon"), "hwmon", "") {
@@ -109,7 +114,7 @@ pub fn all_sensors(sys: &Path) -> Vec<(Channel, String, PathBuf)> {
         let count = seen.entry(name.clone()).or_default();
         *count += 1;
         let chip = if *count == 1 { name } else { format!("{name}#{count}") };
-        for channel in Channel::ALL {
+        for &channel in channels {
             let prefix = channel.prefix();
             let mut ns: Vec<u32> = channel
                 .suffixes()
@@ -134,7 +139,7 @@ pub fn all_sensors(sys: &Path) -> Vec<(Channel, String, PathBuf)> {
 
 /// All sensors of `channel` as `(identifier, value file)`.
 pub fn sensors(sys: &Path, channel: Channel) -> Vec<(String, PathBuf)> {
-    all_sensors(sys)
+    scan(sys, &[channel])
         .into_iter()
         .filter(|(c, _, _)| *c == channel)
         .map(|(_, id, file)| (id, file))
