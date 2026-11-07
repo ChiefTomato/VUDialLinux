@@ -58,6 +58,8 @@ pub struct ColorPreview {
 pub enum Action {
     Provision,
     Remove(String),
+    /// Exchange the configs of two dials (by UID); a missing config moves.
+    Swap(String, String),
 }
 
 /// One line of the dial list: online dials from the status, plus
@@ -72,6 +74,8 @@ pub struct Row {
     /// Raw source value with unit, e.g. "47.3 °C"; empty if unknown.
     pub value: String,
     pub error: String,
+    /// Marked as the first dial of a swap.
+    pub marked: bool,
 }
 
 /// Format a source value with its unit, using k/M/G suffixes.
@@ -104,6 +108,8 @@ pub struct App {
     pub provision_id: Option<u64>,
     pub suggestions: Suggestions,
     pub preview: Preview,
+    /// UID marked with `w` as the first dial of a swap.
+    pub swap_mark: Option<String>,
 }
 
 fn unix_now() -> u64 {
@@ -132,6 +138,7 @@ impl App {
             provision_id: None,
             suggestions,
             preview: Preview::default(),
+            swap_mark: None,
         };
         app.reload_config();
         app.refresh_status();
@@ -309,6 +316,7 @@ impl App {
             percent: None,
             value: String::new(),
             error: String::new(),
+            marked: self.swap_mark.as_deref() == Some(uid),
         };
         if let Some(s) = &self.status {
             for d in &s.dials {
@@ -337,6 +345,42 @@ impl App {
         self.rows().get(self.selected).map(|r| r.uid.clone())
     }
 
+    /// "dial 3 (GPU TEMP)" by bus index when online, else by UID.
+    fn dial_label(&self, uid: &str) -> String {
+        let row = self.rows().into_iter().find(|r| r.uid == uid);
+        let id = row.as_ref().and_then(|r| r.index).map_or(uid.to_string(), |i| i.to_string());
+        match self.config.dials.get(uid) {
+            Some(c) if !c.name.is_empty() => format!("dial {id} ({})", c.name),
+            Some(_) => format!("dial {id}"),
+            None => format!("dial {id} (not configured)"),
+        }
+    }
+
+    /// `w` in the list: mark the first dial, or ask to swap with the mark.
+    fn swap_key(&mut self) -> Mode {
+        let Some(uid) = self.selected_uid() else { return Mode::List };
+        match self.swap_mark.take() {
+            None if !self.config.dials.contains_key(&uid) => {
+                self.message = format!("{} has no config to swap", self.dial_label(&uid));
+            }
+            None => {
+                self.message = format!("{} marked: select another dial and press w (Esc clears)", self.dial_label(&uid));
+                self.swap_mark = Some(uid);
+            }
+            Some(m) if m == uid => self.message = "swap cancelled".into(),
+            Some(m) => {
+                let (a, b) = (self.dial_label(&m), self.dial_label(&uid));
+                let prompt = if self.config.dials.contains_key(&uid) {
+                    format!("Swap the configs of {a} and {b}? Both faces are redrawn. (y/n)")
+                } else {
+                    format!("Move the config of {a} to {b}? The first dial becomes unconfigured: needle 0, backlight off. (y/n)")
+                };
+                return Mode::Confirm { action: Action::Swap(m, uid), prompt };
+            }
+        }
+        Mode::List
+    }
+
     pub fn key(&mut self, k: KeyEvent) {
         let mode = std::mem::replace(&mut self.mode, Mode::List);
         self.mode = match mode {
@@ -351,7 +395,12 @@ impl App {
     fn key_list(&mut self, k: KeyEvent) -> Mode {
         let n = self.rows().len();
         match k.code {
+            KeyCode::Esc if self.swap_mark.is_some() => {
+                self.swap_mark = None;
+                self.message = "swap cancelled".into();
+            }
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('w') => return self.swap_key(),
             KeyCode::Down | KeyCode::Char('j') if n > 0 => self.selected = (self.selected + 1) % n,
             KeyCode::Up | KeyCode::Char('k') if n > 0 => self.selected = (self.selected + n - 1) % n,
             KeyCode::Enter | KeyCode::Char('e') => {
@@ -534,6 +583,10 @@ impl App {
                         Err(e) => self.message = format!("not removed: {e}"),
                     },
                     Action::Provision => self.request_provision(),
+                    Action::Swap(a, b) => match self.save_with(|c| swap_configs(c, &a, &b)) {
+                        Ok(()) => self.message = format!("configs of {a} and {b} swapped; vudiald reloads both"),
+                        Err(e) => self.message = format!("not swapped: {e}"),
+                    },
                 }
                 Mode::List
             }
@@ -566,6 +619,24 @@ impl App {
             }
             Err(e) => self.message = format!("provisioning not requested: {e}"),
         }
+    }
+}
+
+/// Exchange the configs of dials `a` and `b`; a missing config moves the
+/// other one. `calibration` stays with its dial (it belongs to the physical
+/// needle); a dial left without a config loses it from the file.
+fn swap_configs(c: &mut Config, a: &str, b: &str) {
+    let ca = c.dials.remove(a);
+    let cb = c.dials.remove(b);
+    let cal_a = ca.as_ref().and_then(|d| d.calibration);
+    let cal_b = cb.as_ref().and_then(|d| d.calibration);
+    if let Some(mut d) = cb {
+        d.calibration = cal_a;
+        c.dials.insert(a.to_string(), d);
+    }
+    if let Some(mut d) = ca {
+        d.calibration = cal_b;
+        c.dials.insert(b.to_string(), d);
     }
 }
 
@@ -945,5 +1016,113 @@ mod zone_tests {
         assert_eq!(app.color_line().unwrap(), "Colour now: 128,0,0 (zone 1, 50 % faded in)");
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.color_line().unwrap(), "Colour now: off (base)", "cancelled new zone removed");
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::tests_support::*;
+    use vudial_core::config::Calibration;
+
+    fn named(name: &str, source: Source) -> DialConfig {
+        let mut c = DialConfig::new(source);
+        c.name = name.into();
+        c
+    }
+
+    /// AA and BB online (setup), CC offline.
+    fn with_config(app: &mut App, dials: &[(&str, DialConfig)]) {
+        let mut c = Config::default();
+        for (uid, d) in dials {
+            c.dials.insert(uid.to_string(), d.clone());
+        }
+        c.save(&app.paths.config).unwrap();
+        app.reload_config();
+    }
+
+    fn on_disk(app: &App) -> Config {
+        Config::load(&app.paths.config).unwrap()
+    }
+
+    #[test]
+    fn swaps_two_configs_and_keeps_calibration() {
+        let (mut app, _d) = setup("swap");
+        let mut cpu = named("CPU", Source::Cpu {});
+        cpu.calibration = Some(Calibration { max: 1000, half: 500 });
+        with_config(&mut app, &[("AA", cpu), ("BB", named("RAM", Source::Ram {}))]);
+        press(&mut app, KeyCode::Char('w')); // mark AA
+        assert!(app.rows()[0].marked && app.message.contains("dial 0 (CPU) marked"), "{}", app.message);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('w'));
+        let Mode::Confirm { prompt, .. } = &app.mode else { panic!("no confirm") };
+        assert!(prompt.starts_with("Swap the configs of dial 0 (CPU) and dial 1 (RAM)?"), "{prompt}");
+        press(&mut app, KeyCode::Char('y'));
+        let c = on_disk(&app);
+        assert_eq!((c.dials["AA"].name.as_str(), c.dials["BB"].name.as_str()), ("RAM", "CPU"));
+        assert_eq!(c.dials["AA"].source, Source::Ram {});
+        assert_eq!(c.dials["AA"].calibration, Some(Calibration { max: 1000, half: 500 }), "stays with AA");
+        assert_eq!(c.dials["BB"].calibration, None);
+        assert!(app.swap_mark.is_none() && !app.rows()[0].marked);
+    }
+
+    #[test]
+    fn moves_config_to_unconfigured_dial() {
+        let (mut app, _d) = setup("swap-move");
+        with_config(&mut app, &[("AA", named("CPU", Source::Cpu {}))]);
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('w'));
+        let Mode::Confirm { prompt, .. } = &app.mode else { panic!("no confirm") };
+        assert!(prompt.starts_with("Move the config of dial 0 (CPU) to dial 1 (not configured)?"), "{prompt}");
+        press(&mut app, KeyCode::Char('y'));
+        let c = on_disk(&app);
+        assert!(!c.dials.contains_key("AA"));
+        assert_eq!(c.dials["BB"].name, "CPU");
+    }
+
+    #[test]
+    fn offline_dial_can_be_swapped() {
+        let (mut app, _d) = setup("swap-offline");
+        with_config(&mut app, &[("AA", named("CPU", Source::Cpu {})), ("CC", named("OLD", Source::Ram {}))]);
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down); // CC (offline, listed last)
+        press(&mut app, KeyCode::Char('w'));
+        let Mode::Confirm { prompt, .. } = &app.mode else { panic!("no confirm") };
+        assert!(prompt.contains("dial CC (OLD)"), "{prompt}");
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(on_disk(&app).dials["AA"].name, "OLD");
+    }
+
+    #[test]
+    fn cancel_paths() {
+        let (mut app, _d) = setup("swap-cancel");
+        with_config(&mut app, &[("AA", named("CPU", Source::Cpu {})), ("BB", named("RAM", Source::Ram {}))]);
+        // Unconfigured first dial cannot be marked.
+        let mut c = on_disk(&app);
+        c.dials.remove("AA");
+        c.save(&app.paths.config).unwrap();
+        app.reload_config();
+        press(&mut app, KeyCode::Char('w'));
+        assert!(app.swap_mark.is_none() && app.message.contains("no config"), "{}", app.message);
+        with_config(&mut app, &[("AA", named("CPU", Source::Cpu {})), ("BB", named("RAM", Source::Ram {}))]);
+
+        // w twice on the same dial: cancelled.
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Char('w'));
+        assert!(app.swap_mark.is_none() && matches!(app.mode, Mode::List));
+
+        // Esc clears the mark without quitting.
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.swap_mark.is_none() && !app.quit);
+
+        // n at the prompt: nothing changes.
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(on_disk(&app).dials["AA"].name, "CPU");
+        assert!(app.swap_mark.is_none());
     }
 }

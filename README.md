@@ -55,7 +55,7 @@ systemctl --user enable --now vudiald
 vudial-tui
 ```
 
-Keys: Enter edit dial, `x` remove dial config, `s` daemon settings, `p` provision new dials, `r` reload, `q` quit. Saved changes are applied by the running daemon.
+Keys: Enter edit dial, `w` swap config between two dials (press on the first, then on the second; to an unconfigured dial the config moves), `x` remove dial config, `s` daemon settings, `p` provision new dials, `r` reload, `q` quit. Saved changes are applied by the running daemon.
 
 New, unprovisioned dials are registered only on request: `p` in the TUI while the daemon runs, or `vudiald --provision` while the daemon is stopped. Connect and provision one new dial at a time: with two new dials attached, one request assigned them addresses already in use by existing dials (observed). If dials collide, disconnect the new ones and provision again with only the previous chain attached. The vendor FAQ (https://vudials.com/) gives the same procedure for dials showing the same data.
 

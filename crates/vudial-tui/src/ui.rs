@@ -11,7 +11,7 @@ use vudial_core::color::color_at;
 use crate::app::{App, ColorPreview, Mode, ZoneEdit};
 use crate::form::{self, Form};
 
-const LIST_KEYS: &str = "↑/↓ select · Enter edit · x remove config · s daemon settings · p provision · r reload config · q quit";
+const LIST_KEYS: &str = "↑/↓ select · Enter edit · w swap config (mark, then target) · x remove config · s daemon settings · p provision · r reload config · q quit";
 const FORM_KEYS: &str = "↑/↓ field · ←/→ choose · type to edit · Ctrl-U clear · Enter save · Esc cancel";
 const ZONE_LIST_KEYS: &str = "↑/↓ select · Enter edit · a add · d delete · J/K move down/up · Esc back to dial";
 const ZONE_FORM_KEYS: &str = "↑/↓ field · ←/→ colour presets · type to edit · Ctrl-U clear · Enter apply · Esc cancel";
@@ -107,7 +107,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App) {
         .map(|r| {
             let error_style = if r.error.is_empty() { Style::default() } else { Style::default().red() };
             Row::new(vec![
-                r.index.map_or("-".into(), |i| i.to_string()).into(),
+                format!("{}{}", r.index.map_or("-".into(), |i| i.to_string()), if r.marked { " ⇄" } else { "" }).into(),
                 r.uid.into(),
                 r.name.into(),
                 r.source.into(),
@@ -121,7 +121,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(3),
+            Constraint::Length(5),
             Constraint::Length(25),
             Constraint::Length(14),
             Constraint::Length(24),
