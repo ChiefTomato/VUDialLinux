@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use vudial_core::config::{DEFAULT_INTERVAL_MS, DialConfig, Source};
+use vudial_core::color::{color_at, top_zone};
+use vudial_core::config::{Color, DEFAULT_INTERVAL_MS, DialConfig, Range, Source, Zone};
 use vudial_core::face::format_value;
 use vudial_core::source::{self, Sampler};
 use vudial_core::status::{ProvisionRequest, ProvisionState};
@@ -25,9 +26,33 @@ pub struct Paths {
 
 pub enum Mode {
     List,
-    EditDial { uid: String, form: Form },
+    /// Dial editor; `zones` is set while the zone list is open.
+    EditDial { uid: String, form: Form, zones: Option<ZoneEdit> },
     EditDaemon { form: Form },
     Confirm { action: Action, prompt: String },
+}
+
+/// Zone list inside the dial editor.
+#[derive(Default)]
+pub struct ZoneEdit {
+    /// Index into the dial form's zones.
+    pub selected: usize,
+    /// Zone form open for `selected`.
+    pub editing: Option<ZoneEditing>,
+}
+
+pub struct ZoneEditing {
+    pub form: Form,
+    /// Added with `a`: removed again when the edit is cancelled.
+    pub new: bool,
+}
+
+/// Inputs of the colour preview in the dial editor.
+pub struct ColorPreview {
+    pub base: Color,
+    pub zones: Vec<Zone>,
+    pub range: Range,
+    pub value: Option<f64>,
 }
 
 pub enum Action {
@@ -205,6 +230,39 @@ impl App {
         }
     }
 
+    /// Colour preview inputs: the form's base colour, its zones (with the
+    /// zone being edited as typed, if valid), range and the live value.
+    /// `None` outside the dial editor or while base or range is invalid.
+    pub fn color_preview(&self) -> Option<ColorPreview> {
+        let Mode::EditDial { form, zones: edit, .. } = &self.mode else { return None };
+        let mut zones = form.zones.clone();
+        if let Some(z) = edit
+            && let Some(ed) = &z.editing
+            && let Ok(zone) = form::to_zone(&ed.form)
+            && let Some(slot) = zones.get_mut(z.selected)
+        {
+            *slot = zone;
+        }
+        let range = form::to_range(form).ok().filter(|r| r.min < r.max)?;
+        Some(ColorPreview { base: form::base_color(form).ok()?, zones, range, value: self.preview.value })
+    }
+
+    /// Current backlight colour line for the dial editor.
+    pub fn color_line(&self) -> Option<String> {
+        let Mode::EditDial { .. } = &self.mode else { return None };
+        let Some(p) = self.color_preview() else {
+            return Some("Colour: base colour or range invalid".into());
+        };
+        let Some(v) = p.value else { return Some("Colour: waiting for a value".into()) };
+        let c = color_at(p.base, &p.zones, v);
+        let why = match top_zone(&p.zones, v) {
+            None => "base".to_string(),
+            Some((i, w)) if w >= 1.0 => format!("zone {}", i + 1),
+            Some((i, w)) => format!("zone {}, {:.0} % faded in", i + 1, w * 100.0),
+        };
+        Some(format!("Colour now: {} ({why})", form::fmt_color(c)))
+    }
+
     /// Source line for the dial editor: live value, its needle position
     /// with the form's range, and the unit's example range.
     pub fn preview_line(&self) -> Option<String> {
@@ -283,7 +341,7 @@ impl App {
         let mode = std::mem::replace(&mut self.mode, Mode::List);
         self.mode = match mode {
             Mode::List => self.key_list(k),
-            Mode::EditDial { uid, form } => self.key_dial(k, uid, form),
+            Mode::EditDial { uid, form, zones } => self.key_dial(k, uid, form, zones),
             Mode::EditDaemon { form } => self.key_daemon(k, form),
             Mode::Confirm { action, prompt } => self.key_confirm(k, action, prompt),
         };
@@ -303,7 +361,7 @@ impl App {
                         c.interval_ms = DEFAULT_INTERVAL_MS.max(self.config.daemon.min_interval_ms);
                         c
                     });
-                    return Mode::EditDial { form: form::dial_form(&cfg, &self.suggestions), uid };
+                    return Mode::EditDial { form: form::dial_form(&cfg, &self.suggestions), uid, zones: None };
                 }
             }
             KeyCode::Char('x') => {
@@ -336,11 +394,18 @@ impl App {
         }
     }
 
-    fn key_dial(&mut self, k: KeyEvent, uid: String, mut form: Form) -> Mode {
+    fn key_dial(&mut self, k: KeyEvent, uid: String, mut form: Form, zones: Option<ZoneEdit>) -> Mode {
+        if let Some(z) = zones {
+            let zones = self.key_zones(k, &mut form, z);
+            return Mode::EditDial { uid, form, zones };
+        }
         match k.code {
             KeyCode::Esc => {
                 self.message = "edit cancelled".into();
                 Mode::List
+            }
+            KeyCode::Enter if form.current().key == "zones" => {
+                Mode::EditDial { uid, form, zones: Some(ZoneEdit::default()) }
             }
             KeyCode::Enter => match form::to_dial(&form).and_then(|mut cfg| {
                 self.save_with(|c| {
@@ -355,14 +420,84 @@ impl App {
                 }
                 Err(e) => {
                     self.message = format!("not saved: {e}");
-                    Mode::EditDial { uid, form }
+                    Mode::EditDial { uid, form, zones: None }
                 }
             },
             _ => {
                 Self::edit_form(&mut form, k);
-                Mode::EditDial { uid, form }
+                Mode::EditDial { uid, form, zones: None }
             }
         }
+    }
+
+    /// Keys in the zone list or zone form. `None` closes the zone list.
+    /// Changes go to the dial form; they are saved with the dial.
+    fn key_zones(&mut self, k: KeyEvent, form: &mut Form, mut z: ZoneEdit) -> Option<ZoneEdit> {
+        let mut zones = form.zones.clone();
+        if let Some(mut ed) = z.editing.take() {
+            match k.code {
+                KeyCode::Esc => {
+                    if ed.new && z.selected < zones.len() {
+                        zones.remove(z.selected);
+                        z.selected = z.selected.saturating_sub(1);
+                        form.set_zones(zones);
+                    }
+                    self.message = "zone edit cancelled".into();
+                }
+                KeyCode::Enter => match form::to_zone(&ed.form) {
+                    Ok(zone) => {
+                        zones[z.selected] = zone;
+                        form.set_zones(zones);
+                        self.message = format!("zone {} set; Esc back to the dial, Enter there saves", z.selected + 1);
+                    }
+                    Err(e) => {
+                        self.message = format!("zone not set: {e}");
+                        z.editing = Some(ed);
+                    }
+                },
+                _ => {
+                    Self::edit_form(&mut ed.form, k);
+                    z.editing = Some(ed);
+                }
+            }
+            return Some(z);
+        }
+        let n = zones.len();
+        let sel = z.selected;
+        match k.code {
+            KeyCode::Esc => return None,
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => z.selected = (sel + 1) % n,
+            KeyCode::Up | KeyCode::Char('k') if n > 0 => z.selected = (sel + n - 1) % n,
+            KeyCode::Char('a') => {
+                let zone = form::new_zone(form::to_range(form).unwrap_or_default());
+                let at = if n == 0 { 0 } else { sel + 1 };
+                zones.insert(at, zone);
+                form.set_zones(zones);
+                z.selected = at;
+                z.editing = Some(ZoneEditing { form: form::zone_form(&zone), new: true });
+            }
+            KeyCode::Char('d') if n > 0 => {
+                zones.remove(sel);
+                form.set_zones(zones);
+                z.selected = sel.min(n.saturating_sub(2));
+                self.message = format!("zone {} deleted", sel + 1);
+            }
+            KeyCode::Char('J') if sel + 1 < n => {
+                zones.swap(sel, sel + 1);
+                form.set_zones(zones);
+                z.selected = sel + 1;
+            }
+            KeyCode::Char('K') if sel > 0 && sel < n => {
+                zones.swap(sel, sel - 1);
+                form.set_zones(zones);
+                z.selected = sel - 1;
+            }
+            KeyCode::Enter if sel < n => {
+                z.editing = Some(ZoneEditing { form: form::zone_form(&zones[sel]), new: false });
+            }
+            _ => {}
+        }
+        Some(z)
     }
 
     fn key_daemon(&mut self, k: KeyEvent, mut form: Form) -> Mode {
@@ -632,6 +767,25 @@ mod render_tests {
             println!("{list}\n\n{form}\n\n{confirm}");
         }
     }
+
+    #[test]
+    fn renders_zone_list_and_zone_form() {
+        let (mut app, _d) = setup("render-zones");
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        let Mode::EditDial { form, .. } = &mut app.mode else { panic!() };
+        form.cursor = form.fields.iter().position(|f| f.key == "zones").unwrap();
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        assert!(render(&app).contains("No zones"));
+        press(&mut app, crossterm::event::KeyCode::Char('a'));
+        let zone_form = render(&app);
+        assert!(zone_form.contains("zone 1") && zone_form.contains("Fade"), "{zone_form}");
+        press(&mut app, crossterm::event::KeyCode::Enter);
+        let list = render(&app);
+        assert!(list.contains("above 80  red  hard") && list.contains("a add"), "{list}");
+        if std::env::var_os("SHOW").is_some() {
+            println!("{zone_form}\n\n{list}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -692,5 +846,104 @@ mod preview_tests {
         let line = app.preview_line().unwrap();
         assert!(line.starts_with("Source: unavailable"), "{line}");
         assert!(line.ends_with("unit °C, example range 20–90"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod zone_tests {
+    use super::tests_support::*;
+    use crossterm::event::{KeyEventKind, KeyModifiers};
+
+    fn ctrl_u(app: &mut App) {
+        app.key(KeyEvent::new_with_kind(KeyCode::Char('u'), KeyModifiers::CONTROL, KeyEventKind::Press));
+    }
+
+    /// Open the editor for dial AA and put the cursor on the Zones row.
+    fn open_zones_row(app: &mut App) {
+        press(app, KeyCode::Enter);
+        let Mode::EditDial { form, .. } = &mut app.mode else { panic!("not editing") };
+        form.cursor = form.fields.iter().position(|f| f.key == "zones").unwrap();
+    }
+
+    fn zones(app: &App) -> Vec<Zone> {
+        let Mode::EditDial { form, .. } = &app.mode else { panic!("not editing") };
+        form.zones.clone()
+    }
+
+    #[test]
+    fn add_edit_move_delete_and_save() {
+        let (mut app, _d) = setup("zones");
+        open_zones_row(&mut app);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::EditDial { zones: Some(_), .. }));
+
+        press(&mut app, KeyCode::Char('a')); // zone 1, form open
+        ctrl_u(&mut app);
+        typ(&mut app, "50"); // above
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down); // colour
+        press(&mut app, KeyCode::Right); // red → orange
+        press(&mut app, KeyCode::Down); // fade
+        ctrl_u(&mut app);
+        typ(&mut app, "10");
+        press(&mut app, KeyCode::Enter);
+        let z = zones(&app);
+        assert_eq!((z.len(), z[0].above, z[0].fade), (1, Some(50.0), 10.0), "{}", app.message);
+        assert_eq!(z[0].color, Color { r: 255, g: 128, b: 0, w: 0 });
+
+        press(&mut app, KeyCode::Char('a')); // zone 2 (default: above 80, red)
+        press(&mut app, KeyCode::Esc); // cancelled: new zone removed
+        assert_eq!(zones(&app).len(), 1);
+
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Enter); // keep defaults
+        assert_eq!(zones(&app)[1].above, Some(80.0));
+        press(&mut app, KeyCode::Char('K')); // move zone 2 up
+        assert_eq!(zones(&app)[0].above, Some(80.0));
+        press(&mut app, KeyCode::Char('J'));
+        assert_eq!(zones(&app)[1].above, Some(80.0));
+        press(&mut app, KeyCode::Char('d')); // delete zone 2
+        assert_eq!(zones(&app).len(), 1);
+
+        press(&mut app, KeyCode::Esc); // back to the dial form
+        assert!(matches!(app.mode, Mode::EditDial { zones: None, .. }));
+        press(&mut app, KeyCode::Down); // off the Zones row
+        press(&mut app, KeyCode::Enter); // save
+        assert!(matches!(app.mode, Mode::List), "{}", app.message);
+        let c = Config::load(&app.paths.config).unwrap();
+        assert_eq!(c.dials["AA"].zones.len(), 1);
+    }
+
+    #[test]
+    fn invalid_zone_stays_open() {
+        let (mut app, _d) = setup("zones-invalid");
+        open_zones_row(&mut app);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a'));
+        ctrl_u(&mut app); // no above, no below
+        press(&mut app, KeyCode::Enter);
+        assert!(app.message.starts_with("zone not set: Above/Below"), "{}", app.message);
+        let Mode::EditDial { zones: Some(z), .. } = &app.mode else { panic!() };
+        assert!(z.editing.is_some());
+    }
+
+    #[test]
+    fn colour_line_names_zone_and_fade() {
+        let (mut app, _d) = setup("zones-colour");
+        open_zones_row(&mut app);
+        assert_eq!(app.color_line().unwrap(), "Colour: waiting for a value");
+        app.preview.value = Some(90.0);
+        assert_eq!(app.color_line().unwrap(), "Colour now: off (base)");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('a')); // above 80, red, hard
+        assert_eq!(app.color_line().unwrap(), "Colour now: red (zone 1)", "zone form previews as typed");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down); // fade
+        ctrl_u(&mut app);
+        typ(&mut app, "20");
+        assert_eq!(app.color_line().unwrap(), "Colour now: 128,0,0 (zone 1, 50 % faded in)");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.color_line().unwrap(), "Colour now: off (base)", "cancelled new zone removed");
     }
 }

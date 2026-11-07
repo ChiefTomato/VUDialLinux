@@ -58,10 +58,14 @@ pub struct DialConfig {
     pub range: Range,
     #[serde(default)]
     pub backlight: Color,
-    /// Backlight overrides, ascending by `above`. The highest one whose
-    /// `above` is exceeded wins.
+    /// Colour zones over the base `backlight`, applied in order (later
+    /// wins); see [`crate::color`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub thresholds: Vec<Threshold>,
+    pub zones: Vec<Zone>,
+    /// Old form of `zones`: read, converted by [`Config::parse`], never
+    /// written.
+    #[serde(default, rename = "thresholds", skip_serializing)]
+    legacy_thresholds: Vec<Threshold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<Face>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,7 +86,8 @@ impl DialConfig {
             source,
             range: Range::default(),
             backlight: Color::default(),
-            thresholds: Vec::new(),
+            zones: Vec::new(),
+            legacy_thresholds: Vec::new(),
             face: None,
             easing: None,
             calibration: None,
@@ -210,12 +215,34 @@ pub struct Color {
     pub w: u8,
 }
 
+/// Old colour override: `color` when the value is above `above`. Read
+/// from configs written before zones and converted to a [`Zone`] with
+/// `fade = 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Threshold {
-    /// Source value, in the same unit as `range`.
     pub above: f64,
     pub color: Color,
+}
+
+/// A colour zone. Covers values `> above`, `< below`, or both (a band).
+/// Positions and `fade` are in the source's unit. Within `fade` of a
+/// boundary, inside the zone, the colour blends linearly from the colour
+/// beneath to `color`; `fade = 0` switches at the boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Zone {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub below: Option<f64>,
+    pub color: Color,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -249,8 +276,11 @@ pub struct Calibration {
 impl Config {
     /// Parse and validate.
     pub fn parse(s: &str) -> Result<Self> {
-        let c: Config = toml::from_str(s)?;
+        let mut c: Config = toml::from_str(s)?;
         c.validate()?;
+        for dial in c.dials.values_mut() {
+            dial.migrate_thresholds();
+        }
         Ok(c)
     }
 
@@ -296,6 +326,16 @@ impl Config {
 }
 
 impl DialConfig {
+    /// Convert old `thresholds` to zones (`above`, `fade = 0`). Ascending
+    /// order and "later wins" give the old "highest exceeded wins".
+    fn migrate_thresholds(&mut self) {
+        let old = std::mem::take(&mut self.legacy_thresholds);
+        self.zones.extend(
+            old.into_iter()
+                .map(|t| Zone { above: Some(t.above), below: None, color: t.color, fade: 0.0 }),
+        );
+    }
+
     fn validate(&self, min_interval_ms: u64) -> std::result::Result<(), (&'static str, &'static str)> {
         if self.interval_ms < min_interval_ms {
             return Err(("interval_ms", "below daemon.min_interval_ms"));
@@ -350,11 +390,31 @@ impl DialConfig {
         if self.range.min >= self.range.max {
             return Err(("range", "min must be below max"));
         }
-        if self.thresholds.iter().any(|t| !t.above.is_finite()) {
+        let old = &self.legacy_thresholds;
+        if !old.is_empty() && !self.zones.is_empty() {
+            return Err(("thresholds", "use zones only (thresholds is the old form)"));
+        }
+        if old.iter().any(|t| !t.above.is_finite()) {
             return Err(("thresholds.above", "must be finite"));
         }
-        if self.thresholds.windows(2).any(|w| w[0].above >= w[1].above) {
+        if old.windows(2).any(|w| w[0].above >= w[1].above) {
             return Err(("thresholds", "must be strictly ascending by above"));
+        }
+        for z in &self.zones {
+            if z.above.is_none() && z.below.is_none() {
+                return Err(("zones", "need above, below or both"));
+            }
+            if z.above.is_some_and(|v| !v.is_finite()) || z.below.is_some_and(|v| !v.is_finite()) {
+                return Err(("zones", "above and below must be finite"));
+            }
+            if let (Some(a), Some(b)) = (z.above, z.below)
+                && a >= b
+            {
+                return Err(("zones", "above must be below below"));
+            }
+            if !z.fade.is_finite() || z.fade < 0.0 {
+                return Err(("zones.fade", "must be 0 or more"));
+            }
         }
         if let Some(Face::Image { path }) = &self.face
             && !absolute(path)
@@ -431,7 +491,14 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
         assert_eq!(d.name, "CPU");
         assert_eq!(d.source, Source::Cpu {});
         assert_eq!(d.backlight, Color { r: 0, g: 0, b: 0, w: 64 });
-        assert_eq!(d.thresholds[0].color, Color { r: 255, g: 160, b: 0, w: 0 });
+        assert_eq!(
+            d.zones,
+            [
+                Zone { above: Some(60.0), below: None, color: Color { r: 255, g: 160, b: 0, w: 0 }, fade: 0.0 },
+                Zone { above: Some(80.0), below: None, color: Color { r: 255, g: 0, b: 0, w: 0 }, fade: 0.0 },
+            ],
+            "thresholds migrated to zones"
+        );
         assert_eq!(d.face, Some(Face::Generated { label: "CPU".into(), unit: "%".into() }));
         assert_eq!(d.calibration, Some(Calibration { max: 1000, half: 500 }));
 
@@ -457,6 +524,18 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
         let c = Config::parse(&one_dial("source = { kind = \"ram\" }")).unwrap();
         assert_eq!(c.dials[UID], DialConfig::new(Source::Ram {}));
         assert_eq!(c.dials[UID].interval(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn zones_parse_and_save_without_thresholds() {
+        let body = "source = { kind = \"cpu\" }\nzones = [\n  { below = 20, color = { g = 255 }, fade = 20 },\n  { above = 40, below = 60, color = { b = 255 } },\n]";
+        let c = Config::parse(&one_dial(body)).unwrap();
+        let z = &c.dials[UID].zones;
+        assert_eq!(z[0], Zone { above: None, below: Some(20.0), color: Color { r: 0, g: 255, b: 0, w: 0 }, fade: 20.0 });
+        assert_eq!((z[1].above, z[1].below, z[1].fade), (Some(40.0), Some(60.0), 0.0));
+
+        let migrated = Config::parse(FULL).unwrap().to_toml().unwrap();
+        assert!(migrated.contains("zones") && !migrated.contains("thresholds"), "{migrated}");
     }
 
     #[test]
@@ -559,6 +638,15 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
                 "thresholds",
             ),
             ("source = { kind = \"cpu\" }\nthresholds = [{ above = nan, color = {} }]", "thresholds.above"),
+            (
+                "source = { kind = \"cpu\" }\nthresholds = [{ above = 1, color = {} }]\nzones = [{ above = 1, color = {} }]",
+                "thresholds",
+            ),
+            ("source = { kind = \"cpu\" }\nzones = [{ color = {} }]", "zones"),
+            ("source = { kind = \"cpu\" }\nzones = [{ above = 60, below = 40, color = {} }]", "zones"),
+            ("source = { kind = \"cpu\" }\nzones = [{ above = 60, below = 60, color = {} }]", "zones"),
+            ("source = { kind = \"cpu\" }\nzones = [{ below = inf, color = {} }]", "zones"),
+            ("source = { kind = \"cpu\" }\nzones = [{ above = 1, color = {}, fade = -1 }]", "zones.fade"),
             ("source = { kind = \"cpu\" }\nface = { kind = \"image\", path = \"face.png\" }", "face.path"),
         ];
         for (body, field) in dial_cases {

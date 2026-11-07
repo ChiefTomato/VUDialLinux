@@ -3,9 +3,12 @@
 //! convert to and from [`DialConfig`] and [`DaemonConfig`].
 //!
 //! Compound values use short text encodings:
-//! - colour: `r,g,b` (0–255 each). The config's `w` is always saved as 0:
-//!   the W channel has no visible effect on the dials (2026-11-05).
-//! - thresholds: `above=r,g,b; above=r,g,b` (empty = none)
+//! - colour: `r,g,b` (0–255 each) or a preset name ([`COLOR_PRESETS`]).
+//!   The config's `w` is always saved as 0: the W channel has no visible
+//!   effect on the dials (2026-11-05).
+//!
+//! Colour zones are not a text field: the dial form holds them in
+//! [`Form::zones`], edited one at a time with [`zone_form`].
 //! - easing: `dial_step,dial_period,backlight_step,backlight_period` (empty = unset)
 //!
 //! Calibration is not editable here: it is persistent on the dial, cannot be
@@ -16,7 +19,7 @@ use std::path::PathBuf;
 
 use vudial_core::config::{
     Color, DaemonConfig, DialConfig, DiskIoMetric, Easing, Face, GpuMetric, GpuVendor,
-    NetDirection, PressureResource, PressureScope, Range, Source, Threshold,
+    NetDirection, PressureResource, PressureScope, Range, Source, Zone,
 };
 use vudial_core::source::hwmon::Channel;
 
@@ -67,11 +70,26 @@ pub struct Form {
     pub fields: Vec<Field>,
     /// Index into `fields`; always a visible field.
     pub cursor: usize,
+    /// Colour zones of a dial form, in order (later wins); empty otherwise.
+    pub zones: Vec<Zone>,
 }
 
 impl Form {
     fn new(fields: Vec<Field>) -> Self {
-        Form { fields, cursor: 0 }
+        Form { fields, cursor: 0, zones: Vec::new() }
+    }
+
+    fn field_mut(&mut self, key: &str) -> Option<&mut Field> {
+        self.fields.iter_mut().find(|f| f.key == key)
+    }
+
+    /// Replace the zones and refresh the zones row's summary.
+    pub fn set_zones(&mut self, zones: Vec<Zone>) {
+        let summary = zones_summary(&zones);
+        if let Some(f) = self.field_mut("zones") {
+            f.value = summary;
+        }
+        self.zones = zones;
     }
 
     pub fn get(&self, key: &str) -> &str {
@@ -324,8 +342,122 @@ impl SourceFields {
     }
 }
 
-fn fmt_color(c: Color) -> String {
-    format!("{},{},{}", c.r, c.g, c.b)
+/// Named colours offered with Left/Right on colour fields. Values chosen by
+/// judgement.
+pub const COLOR_PRESETS: &[(&str, [u8; 3])] = &[
+    ("white", [255, 255, 255]),
+    ("red", [255, 0, 0]),
+    ("orange", [255, 128, 0]),
+    ("yellow", [255, 255, 0]),
+    ("green", [0, 255, 0]),
+    ("cyan", [0, 255, 255]),
+    ("blue", [0, 0, 255]),
+    ("magenta", [255, 0, 255]),
+    ("off", [0, 0, 0]),
+];
+
+fn preset_names() -> Vec<String> {
+    COLOR_PRESETS.iter().map(|(n, _)| n.to_string()).collect()
+}
+
+/// Preset name when r,g,b match one, else `r,g,b`.
+pub fn fmt_color(c: Color) -> String {
+    match COLOR_PRESETS.iter().find(|(_, v)| *v == [c.r, c.g, c.b]) {
+        Some((name, _)) => name.to_string(),
+        None => format!("{},{},{}", c.r, c.g, c.b),
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    v.to_string()
+}
+
+/// Short description of a zone: bounds, colour, fade.
+pub fn describe_zone(z: &Zone) -> String {
+    let bounds = match (z.above, z.below) {
+        (Some(a), Some(b)) => format!("{} – {}", fmt_num(a), fmt_num(b)),
+        (Some(a), None) => format!("above {}", fmt_num(a)),
+        (None, Some(b)) => format!("below {}", fmt_num(b)),
+        (None, None) => "(no bound)".into(),
+    };
+    let fade = if z.fade > 0.0 { format!("fade {}", fmt_num(z.fade)) } else { "hard".into() };
+    format!("{bounds}  {}  {fade}", fmt_color(z.color))
+}
+
+fn zones_summary(zones: &[Zone]) -> String {
+    match zones.len() {
+        0 => "none".into(),
+        n => format!("{n}: {}", zones.iter().map(describe_zone).collect::<Vec<_>>().join("; ")),
+    }
+}
+
+/// A new zone for `range`: above 80 % of the range, red, hard switch.
+pub fn new_zone(range: Range) -> Zone {
+    let above = range.min + 0.8 * (range.max - range.min);
+    Zone { above: Some(above), below: None, color: Color { r: 255, g: 0, b: 0, w: 0 }, fade: 0.0 }
+}
+
+/// Form for one colour zone.
+pub fn zone_form(z: &Zone) -> Form {
+    let opt = |v: Option<f64>| v.map_or(String::new(), fmt_num);
+    Form::new(vec![
+        Field::text(
+            "above",
+            "Above",
+            opt(z.above),
+            "Zone covers values above this, in the source's unit. Empty = no lower bound.",
+        ),
+        Field::text(
+            "below",
+            "Below",
+            opt(z.below),
+            "Zone covers values below this. Empty = no upper bound. Both set = a band, e.g. above 40, below 60.",
+        ),
+        Field::text("color", "Colour", fmt_color(z.color), "r,g,b (0-255 each) or a preset name; Left/Right: presets.")
+            .suggest(preset_names()),
+        Field::text(
+            "fade",
+            "Fade",
+            fmt_num(z.fade),
+            "Blend width inside the zone, in the source's unit. 0 = hard switch at the boundary. \
+             Example: above 80, fade 20 = colour beneath at 80, full zone colour from 100.",
+        ),
+    ])
+}
+
+fn opt_num(field: &str, s: &str) -> Result<Option<f64>, String> {
+    match s.trim() {
+        "" => Ok(None),
+        v => {
+            let n: f64 = parse(field, v)?;
+            if !n.is_finite() {
+                return Err(format!("{field}: must be finite"));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+/// The zone in a zone form, checked like the config does.
+pub fn to_zone(form: &Form) -> Result<Zone, String> {
+    let above = opt_num("Above", form.get("above"))?;
+    let below = opt_num("Below", form.get("below"))?;
+    if above.is_none() && below.is_none() {
+        return Err("Above/Below: set at least one".into());
+    }
+    if let (Some(a), Some(b)) = (above, below)
+        && a >= b
+    {
+        return Err("Above/Below: above must be less than below".into());
+    }
+    let fade: f64 = match form.get("fade").trim() {
+        "" => 0.0,
+        v => parse("Fade", v)?,
+    };
+    if !fade.is_finite() || fade < 0.0 {
+        return Err("Fade: must be 0 or more".into());
+    }
+    Ok(Zone { above, below, color: parse_color("Colour", form.get("color"))?, fade })
 }
 
 fn fmt_list<T: ToString>(v: &[T]) -> String {
@@ -340,17 +472,11 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
         Some(Face::Generated { label, unit }) => ("generated", label.clone(), unit.clone(), String::new()),
         Some(Face::Image { path }) => ("image", String::new(), String::new(), path.display().to_string()),
     };
-    let thresholds = cfg
-        .thresholds
-        .iter()
-        .map(|t| format!("{}={}", t.above, fmt_color(t.color)))
-        .collect::<Vec<_>>()
-        .join("; ");
     let easing = cfg.easing.map_or(String::new(), |e| {
         fmt_list(&[e.dial_step, e.dial_period, e.backlight_step, e.backlight_period])
     });
 
-    Form::new(vec![
+    let mut form = Form::new(vec![
         Field::text("name", "Name", cfg.name.clone(), "Display name, free text."),
         Field::text("interval_ms", "Interval (ms)", cfg.interval_ms.to_string(), "Update interval; at least daemon min_interval_ms."),
         Field::choice("source", "Source", src.kind, &SOURCES.iter().map(|(k, _)| *k).collect::<Vec<_>>(), "Left/Right: data source."),
@@ -382,8 +508,23 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
         Field::text("path", "File path", src.path.clone(), "Absolute path of a file or FIFO holding a number.").when("source", &["file"]),
         Field::text("min", "Range min", cfg.range.min.to_string(), "Source value shown at 0 %, in the source's unit (see Source line)."),
         Field::text("max", "Range max", cfg.range.max.to_string(), "Source value shown at 100 %, in the source's unit (see Source line)."),
-        Field::text("backlight", "Backlight", fmt_color(cfg.backlight), "r,g,b (0-255 each). White = equal r,g,b; higher = brighter."),
-        Field::text("thresholds", "Thresholds", thresholds, "above=r,g,b; ... ascending; colour used when value > above."),
+        Field::text(
+            "backlight",
+            "Backlight",
+            fmt_color(cfg.backlight),
+            "Base colour, shown where no zone applies: r,g,b (0-255 each) or a preset; Left/Right: presets.",
+        )
+        .suggest(preset_names()),
+        Field {
+            key: "zones",
+            label: "Zones",
+            value: String::new(),
+            options: Vec::new(),
+            free: false,
+            show_if: None,
+            help: "Enter: edit colour zones. A zone recolours the backlight above and/or below a value, \
+                   with an optional fade; later zones win.",
+        },
         Field::choice("face", "Face", face, &["none", "generated", "image"], "Left/Right: e-ink face."),
         Field::text("label", "Face label", label, "Text at the top of the generated face.").when("face", &["generated"]),
         Field::text("unit", "Face unit", unit, "Unit at the bottom of the generated face; Left/Right: common units.")
@@ -391,7 +532,9 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
             .when("face", &["generated"]),
         Field::text("image", "Face image", image, "Absolute path of a PNG or JPEG.").when("face", &["image"]),
         Field::text("easing", "Easing", easing, "dial_step,dial_period,backlight_step,backlight_period; empty = dial default."),
-    ])
+    ]);
+    form.set_zones(cfg.zones.clone());
+    form
 }
 
 /// Sensor field for hwmon source `kind`, shown only for that kind. Each kind
@@ -423,6 +566,10 @@ fn parse_nums<T: std::str::FromStr>(field: &str, s: &str, n: usize) -> Result<Ve
 }
 
 fn parse_color(field: &str, s: &str) -> Result<Color, String> {
+    let s = s.trim();
+    if let Some((_, [r, g, b])) = COLOR_PRESETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(s)) {
+        return Ok(Color { r: *r, g: *g, b: *b, w: 0 });
+    }
     let v: Vec<u8> = parse_nums(field, s, 3)?;
     Ok(Color { r: v[0], g: v[1], b: v[2], w: 0 })
 }
@@ -485,6 +632,11 @@ pub fn to_source(form: &Form) -> Result<Source, String> {
     })
 }
 
+/// The base backlight in a dial form.
+pub fn base_color(form: &Form) -> Result<Color, String> {
+    parse_color("Backlight", form.get("backlight"))
+}
+
 /// The range in a dial form.
 pub fn to_range(form: &Form) -> Result<Range, String> {
     Ok(Range { min: parse("Range min", form.get("min"))?, max: parse("Range max", form.get("max"))? })
@@ -499,17 +651,11 @@ pub fn to_dial(form: &Form) -> Result<DialConfig, String> {
     cfg.interval_ms = parse("Interval", g("interval_ms"))?;
     cfg.range = to_range(form)?;
     cfg.backlight = parse_color("Backlight", g("backlight"))?;
-    cfg.thresholds = g("thresholds")
-        .split(';')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| {
-            let (above, color) = t
-                .split_once('=')
-                .ok_or_else(|| format!("Thresholds: expected above=r,g,b in {t:?}"))?;
-            Ok(Threshold { above: parse("Thresholds", above)?, color: parse_color("Thresholds", color)? })
-        })
-        .collect::<Result<_, String>>()?;
+    cfg.zones = form
+        .zones
+        .iter()
+        .map(|z| Zone { color: Color { w: 0, ..z.color }, ..*z })
+        .collect();
     cfg.face = match g("face") {
         "generated" => Some(Face::Generated { label: g("label").to_string(), unit: g("unit").to_string() }),
         "image" => Some(Face::Image { path: PathBuf::from(non_empty("Face image", g("image"))?) }),
@@ -604,9 +750,9 @@ mod tests {
         c.interval_ms = 750;
         c.range = Range { min: -10.5, max: 90.0 };
         c.backlight = Color { r: 1, g: 2, b: 3, w: 0 };
-        c.thresholds = vec![
-            Threshold { above: 60.0, color: Color { r: 255, g: 160, b: 0, w: 0 } },
-            Threshold { above: 80.5, color: Color { r: 255, g: 0, b: 0, w: 0 } },
+        c.zones = vec![
+            Zone { above: Some(60.0), below: None, color: Color { r: 255, g: 160, b: 0, w: 0 }, fade: 0.0 },
+            Zone { above: Some(20.0), below: Some(40.5), color: Color { r: 0, g: 0, b: 255, w: 0 }, fade: 2.5 },
         ];
         c.face = Some(Face::Generated { label: "CPU".into(), unit: "%".into() });
         c.easing = Some(Easing { dial_step: 2, dial_period: 50, backlight_step: 5, backlight_period: 100 });
@@ -619,11 +765,11 @@ mod tests {
     fn existing_w_is_shown_without_and_saved_as_zero() {
         let mut c = DialConfig::new(Source::Cpu {});
         c.backlight = Color { r: 50, g: 50, b: 50, w: 50 };
-        c.thresholds = vec![Threshold { above: 1.0, color: Color { r: 9, g: 0, b: 0, w: 9 } }];
+        c.zones = vec![Zone { above: Some(1.0), below: None, color: Color { r: 9, g: 0, b: 0, w: 9 }, fade: 0.0 }];
         let f = dial_form(&c, &Suggestions::default());
-        assert_eq!((f.get("backlight"), f.get("thresholds")), ("50,50,50", "1=9,0,0"));
+        assert_eq!((f.get("backlight"), f.get("zones")), ("50,50,50", "1: above 1  9,0,0  hard"));
         let d = to_dial(&f).unwrap();
-        assert_eq!((d.backlight.w, d.thresholds[0].color.w), (0, 0));
+        assert_eq!((d.backlight.w, d.zones[0].color.w), (0, 0));
     }
 
     #[test]
@@ -700,6 +846,44 @@ mod tests {
     }
 
     #[test]
+    fn zone_form_round_trip_and_errors() {
+        let z = Zone { above: Some(40.0), below: Some(60.0), color: Color { r: 255, g: 128, b: 0, w: 0 }, fade: 5.0 };
+        let mut f = zone_form(&z);
+        assert_eq!(f.get("color"), "orange");
+        assert_eq!(to_zone(&f).unwrap(), z);
+        f.set("below", "");
+        f.set("fade", "");
+        assert_eq!(to_zone(&f).unwrap(), Zone { below: None, fade: 0.0, ..z });
+        f.set("above", "");
+        assert!(to_zone(&f).unwrap_err().starts_with("Above/Below"));
+        f.set("above", "70");
+        f.set("below", "60");
+        assert!(to_zone(&f).unwrap_err().starts_with("Above/Below"));
+        f.set("below", "x");
+        assert!(to_zone(&f).unwrap_err().starts_with("Below"));
+        f.set("below", "");
+        f.set("fade", "-1");
+        assert!(to_zone(&f).unwrap_err().starts_with("Fade"));
+        f.set("fade", "0");
+        f.set("color", "1,2");
+        assert!(to_zone(&f).unwrap_err().starts_with("Colour"));
+    }
+
+    #[test]
+    fn zone_descriptions_and_summary() {
+        let red = Color { r: 255, g: 0, b: 0, w: 0 };
+        let z = |above, below, fade| Zone { above, below, color: red, fade };
+        assert_eq!(describe_zone(&z(Some(80.0), None, 20.0)), "above 80  red  fade 20");
+        assert_eq!(describe_zone(&z(None, Some(20.5), 0.0)), "below 20.5  red  hard");
+        assert_eq!(describe_zone(&z(Some(40.0), Some(60.0), 0.0)), "40 – 60  red  hard");
+        let mut f = dial_form(&DialConfig::new(Source::Cpu {}), &Suggestions::default());
+        assert_eq!(f.get("zones"), "none");
+        f.set_zones(vec![new_zone(Range::default())]);
+        assert_eq!(f.get("zones"), "1: above 80  red  hard");
+        assert_eq!(to_dial(&f).unwrap().zones.len(), 1);
+    }
+
+    #[test]
     fn syntax_errors_name_the_field() {
         let mut f = dial_form(&DialConfig::new(Source::Cpu {}), &Suggestions::default());
         f.set("backlight", "1,2");
@@ -708,12 +892,11 @@ mod tests {
         assert!(to_dial(&f).unwrap_err().starts_with("Backlight"), "w is not accepted");
         f.set("backlight", "1,2,256");
         assert!(to_dial(&f).unwrap_err().starts_with("Backlight"), "0-255 only");
+        f.set("backlight", "Orange");
+        assert_eq!(to_dial(&f).unwrap().backlight, Color { r: 255, g: 128, b: 0, w: 0 });
+        f.set("backlight", "purple");
+        assert!(to_dial(&f).unwrap_err().starts_with("Backlight"));
         f.set("backlight", "0,0,0");
-        f.set("thresholds", "50=1,2,3,4");
-        assert!(to_dial(&f).unwrap_err().starts_with("Thresholds"));
-        f.set("thresholds", "50:1,2,3");
-        assert!(to_dial(&f).unwrap_err().starts_with("Thresholds"));
-        f.set("thresholds", "");
         f.set("interval_ms", "fast");
         assert!(to_dial(&f).unwrap_err().starts_with("Interval"));
         f.set("interval_ms", "1000");

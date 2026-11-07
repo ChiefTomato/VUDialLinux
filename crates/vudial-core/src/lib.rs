@@ -1,6 +1,7 @@
 //! Shared model for vudiald and vudial-tui: config, status file, file paths,
 //! data sources, face renderer.
 
+pub mod color;
 pub mod config;
 pub mod error;
 pub mod face;

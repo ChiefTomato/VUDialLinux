@@ -62,7 +62,7 @@ Derived from the VU-Server source. The reference repo has no license detected by
 | Config format | TOML | `$XDG_CONFIG_HOME/vudial/config.toml`. Written atomically (temp file + rename). |
 | Dial identity | Hardware UID | Config keyed by UID; bus index resolved at runtime. |
 | Data sources | System metrics, GPU metrics, file/FIFO | CPU, RAM, swap, pressure stall, disk space, disk I/O, network, hwmon temperature/fan/power/voltage/current; NVIDIA/AMD GPU; numeric value from a file or FIFO. |
-| Visuals | E-ink image, generated face, RGBW backlight, threshold colors | Generated face: label, unit, scale rendered to 200x144 1-bit. |
+| Visuals | E-ink image, generated face, RGBW backlight, colour zones | Generated face: label, unit, scale rendered to 200x144 1-bit. |
 | Update rate | Per-dial interval, clamped | `min_interval_ms` default 250 (measured 2026-11-06, see test log); skip write when value unchanged. |
 | HW features v1 | Calibration, easing, hot-plug | Reconnect and rescan on hub disconnect. |
 | Shutdown | Zero needle, backlight off | On SIGTERM/SIGINT and clean exit. |
@@ -115,7 +115,7 @@ Defined in `crates/vudial-core/src/{config.rs,status.rs}`; atomic write and path
 
 - Config `$XDG_CONFIG_HOME/vudial/config.toml` (fallback `$HOME/.config`). Unknown keys are errors. Validated on load and before save.
   - `[daemon]`: `port` (`"auto"` or absolute path), `min_interval_ms` (default 250, measured with 6 dials on 2026-11-06; only `> 0` enforced).
-  - `[dials."<UID>"]` (UID = uppercase hex): `name`, `interval_ms` (default 1000, >= `min_interval_ms`), `source` (required, tagged by `kind`: `cpu`, `ram`, `swap`, `pressure{resource=cpu|memory|io, scope=some|full (default some; full rejected for cpu), window=10|60|300 (default 10)}`, `disk{mount}`, `diskio{device, metric=read|write|busy}`, `net{iface, direction=rx|tx}` (bytes/s, scaled by `range`), `temp{sensor}`, `fan{sensor}`, `power{sensor}`, `voltage{sensor}`, `current{sensor}`, `gpu{vendor=nvidia|amd, index, metric=load|memory|temp|power|fan}`, `file{path}`), `range{min,max}` (default 0–100, min < max), `backlight{r,g,b,w}`, `thresholds[{above, color}]` (strictly ascending), optional `face` (`generated{label,unit}` or `image{path}`), `easing{dial_step,dial_period,backlight_step,backlight_period}`, `calibration{max,half}` (config file only, not in the TUI).
+  - `[dials."<UID>"]` (UID = uppercase hex): `name`, `interval_ms` (default 1000, >= `min_interval_ms`), `source` (required, tagged by `kind`: `cpu`, `ram`, `swap`, `pressure{resource=cpu|memory|io, scope=some|full (default some; full rejected for cpu), window=10|60|300 (default 10)}`, `disk{mount}`, `diskio{device, metric=read|write|busy}`, `net{iface, direction=rx|tx}` (bytes/s, scaled by `range`), `temp{sensor}`, `fan{sensor}`, `power{sensor}`, `voltage{sensor}`, `current{sensor}`, `gpu{vendor=nvidia|amd, index, metric=load|memory|temp|power|fan}`, `file{path}`), `range{min,max}` (default 0–100, min < max), `backlight{r,g,b,w}` (base colour), `zones[{above?, below?, color, fade=0}]` (see Colour zones), optional `face` (`generated{label,unit}` or `image{path}`), `easing{dial_step,dial_period,backlight_step,backlight_period}`, `calibration{max,half}` (config file only, not in the TUI).
   - Paths in `source` and `face` must be absolute; existence is not checked at load.
   - serde ignores extra keys on internally tagged unit variants, so `cpu`/`ram`/`swap` are empty struct variants (`Source::Cpu {}`).
 - Status `$XDG_RUNTIME_DIR/vudial/status` (no fallback). Unknown keys ignored. `updated` (unix s), `[hub] path, connected`, `[[dials]] index, uid, name, percent, error`.
@@ -141,6 +141,17 @@ Implemented in `crates/vudial-core/src/source/`. `source::open(&Source)` returns
 
 Open: hwmon numbering stability across boots is not documented (kernel hwmon docs make no statement); the `name#N` suffix for duplicate chips depends on it.
 
+## Colour zones
+
+Decided 2026-11-07 (step 16 interview). Replaces thresholds.
+
+- The base colour is `backlight`. `zones` override it in value ranges: a zone has `above`, `below` or both (a band, `above < below`); boundaries are exclusive, in the source's unit.
+- `fade` (>= 0, default 0, source unit) is a blend width inside the zone from each boundary: `above = 80, fade = 20` gives the colour beneath at 80 and the full zone colour from 100. `fade = 0` switches at the boundary. A band fades inward at both edges (weight = the smaller edge weight).
+- Zones apply in list order: starting from the base, each zone blends the colour so far toward its colour by its weight (linear RGB(W), rounded). A later zone wins and fades from whatever lies beneath it.
+- No value from the source: the last colour stays.
+- Migration: old `thresholds[{above, color}]` are read and converted to `{above, color, fade = 0}` zones in order (same result as "highest exceeded wins"); configs are saved with `zones` only. A dial with both keys is invalid.
+- Example: base white, `{below = 20, green, fade = 20}`, `{above = 80, red, fade = 20}`: green at 0 → white at 20, white to 80, → red at 100.
+
 ## Face renderer
 
 Implemented in `crates/vudial-core/src/face/`. `face::render(&Face, &Range)` returns a 200x144 `GrayImage` (white 255 background, black 0 ink); vudiald packs it with `vudial_hw::eink::pack`. vudial-core depends on vudial-hw only as a dev-dependency (tests, examples), so the panel size is duplicated and a test checks both match.
@@ -157,7 +168,7 @@ Implemented in `crates/vudiald/src/{main.rs,daemon.rs}`. Usage: `vudiald [--conf
 
 - Single-threaded loop: sleeps until the next dial is due (max 100 ms, so signals are handled promptly). SIGTERM/SIGINT/SIGHUP set flags (`signal_hook::flag`).
 - `Daemon` owns an optional `Session` (one open hub). Startup: load config (missing file = no dials; invalid = exit 1). Connect: open port (`auto` = first 0403:6015 device), rescan (retried once on timeout), read map and UIDs. No hub = retry every 2 s (`RECONNECT_INTERVAL`); the error is logged only when it changes. Never provisions.
-- Per configured online dial: easing, calibration and face are sent when set and changed (face also when `range` changes); then every `max(interval_ms, min_interval_ms)`: sample, map to percent, send 0x03 only if the percent changed and 0x13 only if the colour changed. Colour = highest threshold with `value > above`, else `backlight`. A failed write is retried on the next interval.
+- Per configured online dial: easing, calibration and face are sent when set and changed (face also when `range` changes); then every `max(interval_ms, min_interval_ms)`: sample, map to percent, send 0x03 only if the percent changed and 0x13 only if the colour changed. Colour = `vudial_core::color::color_at(backlight, zones, value)` (see Colour zones); with fades the colour changes more often, still at most one 0x13 per interval. A failed write is retried on the next interval.
 - Errors: a hub I/O error or 3 consecutive timeouts (`MAX_TIMEOUTS`) end the session: status `connected = false`, reconnect every 2 s. A fresh session rescans, re-reads UIDs, re-maps config by UID and re-applies every dial's config, face included. A single timeout or error status is recorded in the dial's `error` and retried. Source open/sample errors are recorded; opening is retried each interval.
 - Bus probe: every 5 s (`PROBE_INTERVAL`) the device map is read; detects a silent hub when no dial traffic is due. If the online set differs from the known bus, the session rediscovers and re-applies the config; a dial whose bus index changed is re-initialised. Whether the map changes without a rescan is unverified.
 - Reload: config dir watched with `notify` (atomic saves replace the file by rename); access events are ignored, since reading the file raises them. SIGHUP also reloads. Invalid config is logged and the previous one kept. Unchanged dials keep state; dials removed from the config are parked. Samplers are kept when `source` is unchanged. A changed `daemon.port` parks the dials and reconnects.
@@ -172,7 +183,8 @@ Implemented in `crates/vudial-tui/src/{main.rs,app.rs,form.rs,ui.rs}`. Usage: `v
 
 - List: hub line (path, connected; "stale" when the status is older than 15 s), one row per online dial from the status plus configured dials that are offline: bus index, UID, name, source, needle %, raw value with unit, status/error. Status re-read every 1 s.
 - Keys: Enter edit dial (unconfigured dials start as `cpu`), `x` remove dial config (confirm), `s` daemon settings, `p` provision (confirm, writes the request file, footer follows `[provision]` by id), `r` reload config, `q` quit.
-- Editor: fields per dial, source-specific and face-specific fields shown only when relevant; Left/Right cycles choices and suggestions (interfaces from `/sys/class/net`, hwmon sensors, face units). Compound text: colour `r,g,b` (3 values, 0–255; the config's `w` is saved as 0, since W has no visible effect); thresholds `above=r,g,b; ...`; easing `a,b,c,d`. Calibration is not in the editor (decided 2026-11-07: persistent, no read-back, untested); a hand-set value in the config is kept on save.
+- Editor: fields per dial, source-specific and face-specific fields shown only when relevant; Left/Right cycles choices and suggestions (interfaces from `/sys/class/net`, hwmon sensors, face units). Compound text: colour `r,g,b` (3 values, 0–255) or a preset name, Left/Right cycles presets (white, red, orange 255,128,0, yellow, green, cyan, blue, magenta, off; values by judgement); the config's `w` is saved as 0, since W has no visible effect; easing `a,b,c,d`.
+- Zones: Enter on the Zones row opens the zone list (↑/↓, Enter edit, a add after the selection, d delete, J/K move down/up, Esc back). A zone form has Above, Below, Colour, Fade; Enter applies (checked like the config), Esc cancels (a zone just added is removed). Changes are saved with the dial (Enter in the dial form). Footer: `Colour now: <colour> (base | zone N | zone N, x % faded in)` from the live value, and with `COLORTERM=truecolor|24bit` a strip of the colour over the needle range with a ▲ at the value; the zone being edited is previewed as typed. Calibration is not in the editor (decided 2026-11-07: persistent, no read-back, untested); a hand-set value in the config is kept on save.
 - Source preview: the editor samples the selected source itself (`vudial_core::source`) every 1 s and shows `Source: <value> <unit> → <percent> % with range a–b · unit <u>, example range a–b`. Units from `source::unit`; example ranges from `source::example_range` (judgement: 0–100 %, 20–90 °C, 0–2000 RPM, 0–300 W, 0–125M B/s; none for V, A, file).
 - Source help: with the cursor on the Source field, the footer shows a description of the selected source (what is measured, unit, kernel interface); `form::SOURCES`. Each hwmon kind has its own sensor field so Left/Right cycles that kind's sensors; block devices are suggested for `diskio`.
 - Save: re-reads the config from disk, applies the change, validates, writes atomically; on error the editor stays open with the message.
@@ -252,7 +264,6 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-16. The color threshold functionality needs to be work as gradient between the fixed color and thresholds / steps. Need some way of mixing and matching multiple of these configs on same dial. Interview me to explore how this should work, then how we can design the UI to support.
 17. Make it possible to swap config between dials (usefull when dials are on fixed positions in a computer build)
-18. Create configuration examples (show how easing works, show how threshold works etc.)
+18. Create configuration examples (show how easing works, show how threshold works etc.). The purpose is to better explain within the TUI how to use the different configurations. Easing makes little sense for example. The new threshold functionality must also be well described
 19. Make Code review with effort set to high.

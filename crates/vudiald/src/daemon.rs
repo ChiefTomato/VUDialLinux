@@ -123,16 +123,9 @@ fn rgbw(c: Color) -> Rgbw {
     Rgbw::new(c.r, c.g, c.b, c.w)
 }
 
-/// Backlight for `value`: the highest threshold whose `above` is exceeded,
-/// else the base backlight.
+/// Backlight for `value`: the base backlight with the colour zones applied.
 pub fn backlight_for(cfg: &DialConfig, value: f64) -> Rgbw {
-    rgbw(
-        cfg.thresholds
-            .iter()
-            .rev()
-            .find(|t| value > t.above)
-            .map_or(cfg.backlight, |t| t.color),
-    )
+    rgbw(vudial_core::color::color_at(cfg.backlight, &cfg.zones, value))
 }
 
 /// A configured dial that is online.
@@ -760,7 +753,7 @@ fn open_sampler(dial: &mut Dial) -> bool {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
-    use vudial_core::config::{Range, Threshold};
+    use vudial_core::config::{Range, Zone};
     use vudial_core::config::Source;
     use vudial_hw::mock::MockTransport;
     use vudial_hw::{Command, DataType, Frame, Status as HwStatus};
@@ -865,17 +858,18 @@ mod tests {
     }
 
     #[test]
-    fn backlight_threshold_selection() {
+    fn backlight_zone_selection() {
         let mut c = DialConfig::new(Source::Cpu {});
         c.backlight = Color { r: 1, g: 0, b: 0, w: 0 };
-        c.thresholds = vec![
-            Threshold { above: 60.0, color: Color { r: 0, g: 2, b: 0, w: 0 } },
-            Threshold { above: 80.0, color: Color { r: 0, g: 0, b: 3, w: 0 } },
+        c.zones = vec![
+            Zone { above: Some(60.0), below: None, color: Color { r: 0, g: 2, b: 0, w: 0 }, fade: 0.0 },
+            Zone { above: Some(80.0), below: None, color: Color { r: 0, g: 0, b: 200, w: 0 }, fade: 10.0 },
         ];
         assert_eq!(backlight_for(&c, 10.0), Rgbw::new(1, 0, 0, 0));
         assert_eq!(backlight_for(&c, 60.0), Rgbw::new(1, 0, 0, 0));
         assert_eq!(backlight_for(&c, 60.5), Rgbw::new(0, 2, 0, 0));
-        assert_eq!(backlight_for(&c, 99.0), Rgbw::new(0, 0, 3, 0));
+        assert_eq!(backlight_for(&c, 85.0), Rgbw::new(0, 1, 100, 0));
+        assert_eq!(backlight_for(&c, 99.0), Rgbw::new(0, 0, 200, 0));
     }
 
     #[test]
