@@ -129,7 +129,7 @@ Implemented in `crates/vudial-core/src/source/`. `source::open(&Source)` returns
 |---|---|---|
 | cpu | % total usage | sysinfo; needs >= `MINIMUM_CPU_UPDATE_INTERVAL` (200 ms on Linux, sysinfo source) between refreshes, else `None` |
 | ram | % used | sysinfo |
-| swap | % used | sysinfo; `None` while total swap is 0 |
+| swap | % used | sysinfo; error "no swap configured" while total swap is 0 (shown in the dial status; retried each interval) |
 | pressure | % of time stalled | `/proc/pressure/{cpu,memory,io}`, line `some`/`full`, field `avg10`/`avg60`/`avg300` (https://docs.kernel.org/accounting/psi.html). System-wide CPU `full` is undefined (reads 0), rejected by validation. |
 | disk | % used = (total − available) / total | sysinfo `Disks`, matched by mount point; mount list re-read each sample |
 | diskio | bytes/s (read, write) / % busy | `/sys/block/<dev>/stat` delta: field 3 read sectors, 7 write sectors (× 512 bytes), 10 io_ticks ms → busy % clamped to 100 (https://docs.kernel.org/block/stat.html). `None` on first sample and after a counter reset. TUI suggestions leave out loop/ram/zram devices. |
@@ -273,7 +273,7 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 | R1 | `vudial-core/src/source/diskio.rs:44`, `net.rs` (same pattern) | `new()` stores a baseline sample and both callers sample again immediately, so the first value is a rate over microseconds (busy clamps to 100 %, read/write spikes or 0). Contradicts the help text "No value on the first sample". | **Fixed 2026-11-07 (step 20).** `new()` checks the file is readable without storing the baseline; first `sample()` returns `None`. Same for `net`. Regression test: open + immediate sample → `None`. |
 | R2 | `vudial-tui/src/app.rs:529` | After a zone is applied the message says "Esc back to the dial, Enter there saves", but the cursor is still on the Zones row and Enter reopens the zone list: following the message loops. | **Fixed 2026-11-07 (step 21).** On leaving the zone list move the cursor to the next visible field; message "Enter saves the dial". Test: add zone, Esc, Enter → saved. |
 | R3 | `vudial-tui/src/app.rs:389` | `swap_mark` is not cleared or revalidated when the marked dial's config is removed (`x`, `r`, external edit): the prompt can say "Swap" while a move happens, or report a swap that changed nothing. | **Fixed 2026-11-07 (step 22).** Clear the mark on `x` and `r`; on the second `w`, check the marked UID still has a config (else clear and report). Tests for both paths. |
-| R4 | `vudial-core/src/source/system.rs:89` | Swap returns `None` while total swap is 0; after `swapoff` the dial keeps its last needle and colour and the status shows no error. | Return an error "no swap configured" so the status shows it; update the help text. Test with total 0. |
+| R4 | `vudial-core/src/source/system.rs:89` | Swap returns `None` while total swap is 0; after `swapoff` the dial keeps its last needle and colour and the status shows no error. | **Fixed 2026-11-07 (step 23).** Return an error "no swap configured" so the status shows it; update the help text. Test with total 0. |
 | R5 | `vudiald/src/daemon.rs:234` | The bus-budget warning is printed on every config apply, including each reload and rediscovery (pre-existing behaviour). | Log only when the computed load changes (keep last value in the session). Test: two applies with the same load → one warning. |
 | R6 | `vudial-tui/src/app.rs:656` | `BUS_MS_PER_UPDATE = 32.0` hand-copies `daemon::BUS_TIME_PER_DIAL`. | Move `BUS_TIME_PER_DIAL` and `bus_load` to `vudial-core`; use them in vudiald and the TUI. |
 | R7 | `vudial-tui/src/ui.rs:171` | The zone-list swatch always emits 24-bit colour; the colour strip is gated on `truecolor()`. | Show the swatch only when `truecolor()`; otherwise leave the column empty. |
@@ -284,7 +284,6 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-23. Fix review finding R4 (swap source silent after swapoff).
 24. Fix review finding R5 (repeated bus-budget warning).
 25. Fix review finding R6 (bus time constant into vudial-core).
 26. Fix review finding R7 (swatch without 24-bit colour).

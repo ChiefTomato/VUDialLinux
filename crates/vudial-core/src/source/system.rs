@@ -65,7 +65,8 @@ impl Sampler for Ram {
     }
 }
 
-/// Swap used in %. `None` while no swap is configured (total 0).
+/// Swap used in %. An error while no swap is configured (total 0), so the
+/// dial's status shows it instead of keeping the last value silently.
 pub struct Swap {
     sys: System,
 }
@@ -85,12 +86,15 @@ impl Swap {
 impl Sampler for Swap {
     fn sample(&mut self) -> Result<Option<f64>> {
         self.sys.refresh_memory_specifics(swap_kind());
-        let total = self.sys.total_swap();
-        if total == 0 {
-            return Ok(None);
-        }
-        Ok(Some(ratio_percent(self.sys.used_swap() as f64, total as f64, "swap")?))
+        Ok(Some(swap_percent(self.sys.used_swap(), self.sys.total_swap())?))
     }
+}
+
+fn swap_percent(used: u64, total: u64) -> Result<f64> {
+    if total == 0 {
+        return Err(source_err("no swap configured"));
+    }
+    ratio_percent(used as f64, total as f64, "swap")
 }
 
 /// Space used on the filesystem mounted at `mount`, in %: (total − available)
@@ -130,5 +134,17 @@ impl Sampler for Disk {
         // Re-reads the mount list, so a remount is picked up.
         self.disks.refresh_specifics(true, disk_kind());
         Ok(Some(self.used()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_percent_and_no_swap() {
+        assert_eq!(swap_percent(1, 4).unwrap(), 25.0);
+        assert_eq!(swap_percent(0, 4).unwrap(), 0.0);
+        assert_eq!(swap_percent(0, 0).unwrap_err().to_string(), "source: no swap configured");
     }
 }

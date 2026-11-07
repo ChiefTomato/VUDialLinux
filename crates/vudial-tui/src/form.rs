@@ -211,7 +211,7 @@ impl Suggestions {
 const SOURCES: &[(&str, &str)] = &[
     ("cpu", "cpu: total CPU usage in % across all cores (sysinfo, from /proc/stat)."),
     ("ram", "ram: memory used in % of total (sysinfo)."),
-    ("swap", "swap: swap used in % of total (sysinfo). No value while no swap is configured."),
+    ("swap", "swap: swap used in % of total (sysinfo). Shows the error 'no swap configured' while no swap is active."),
     (
         "pressure",
         "pressure: % of time tasks were stalled waiting for CPU, memory or IO, averaged over 10/60/300 s \
