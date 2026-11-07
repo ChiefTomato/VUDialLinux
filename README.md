@@ -98,3 +98,9 @@ cargo uninstall vudial-tui
 ```
 
 Config and face cache are left in place: `~/.config/vudial/`, `~/.local/state/vudial/`.
+
+## License and origin
+
+Licensed under the GNU General Public License v3.0 or later. See `LICENSE`.
+
+The hub protocol is reimplemented from the behaviour of [SasaKaranovic/VU-Server](https://github.com/SasaKaranovic/VU-Server); no code is copied from it. This project was made with AI assistance (Claude Code).

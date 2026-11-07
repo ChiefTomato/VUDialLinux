@@ -67,7 +67,7 @@ Derived from the VU-Server source. The reference repo has no license detected by
 | Service | systemd user service | `dist/vudiald.service`: `ExecStart=%h/.cargo/bin/vudiald`, `Restart=on-failure`, `RestartSec=2`, `ExecReload` = SIGHUP, `NoNewPrivileges=yes`, `WantedBy=default.target`. `PrivateTmp=` not used: in user services it implicitly enables `PrivateUsers=` and the daemon does not use /tmp. Serial access via udev rule `dist/70-vudial.rules` (uaccess, installed to `/etc/udev/rules.d/`). Matches all FTDI 0403:6015 devices. Install steps in `README.md`. |
 | Distribution | `cargo install` | |
 | Testing | Transport trait + mock hub | Unit tests for framing and commands; manual tests on real hardware (more than 4 dials available). |
-| License | Undecided | |
+| License | GPL-3.0-or-later | `LICENSE` (gnu.org text). README states the protocol origin (VU-Server, reimplemented) and AI assistance. Decided 2026-11-07. |
 
 ### Toolchain and crates
 
@@ -216,17 +216,19 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 
 ## Open questions
 - Bus budget not enforced: ~16 ms per set command, so with every dial changing needle and backlight each interval, `interval >= dials x 32 ms` (judgement from the 2026-11-06 measurement). vudiald does not check this; a check or warning is possible later. Cause of the occasional +100 ms pass (288 ms) unverified, likely the map read's 100 ms gap.
-- Hub address-slot limit: the device map reports 100 slots; 6 dials verified on 2026-11-06; the real chain limit is unverified.
 - Request gap: info requests verified (0 ms drops, 10–50 ms loss-free, default 20 ms, 2026-11-06). E-ink upload (2026-11-06, one upload per setting): 0 ms gap works with a chunk delay >= 50 ms; 0 ms gap + 0 ms delay lost a request; e-ink keeps the 20 ms gap, chunk delay 50 ms. Each setting tested once only. Set commands (0x03, 0x13, 0x04) need no gap; `hub::gap_free` unchanged.
-- Lost set command: one 0x13 (backlight off, dial 0) got no reply at shutdown on 2026-11-06, the first observed loss of a set command (0 of 2072 + 720 in the gap tests). Cause unknown. Mitigated by shutdown retries; during operation the 30 s resend covers it.
 - Reply matching by command code cannot separate a late reply from a reply to the same command (e.g. two UID reads in a row); the hub has no sequence numbers. Not observed (0 mismatches in 2160 info requests incl. 59 losses at 0 ms). Easing writes (0x14–0x17) and calibration (0x05/0x06) are untested with matching: if they do not echo their code, they will time out.
-- Why provisioning with 2 new dials attached assigned slots 1 and 2, which were in use, and why the old dials on those slots then lost their addresses (2026-11-06). Workaround: one new dial at a time.
 - E-ink hold-back: exact settle time between 0 and 0.5 s; whether it depends on image content.
 - Provisioning via the TUI request with 2 unprovisioned dials attached gave address collisions; `--provision` with one unprovisioned dial attached worked twice (2026-11-06). The TUI request with a single new dial is untested.
-- License.
-- Intermittent timeout on the first command after opening the port (seen twice on 2026-11-04; reproduced on 2026-11-05 right after replugging the hub, where both the rescan and its retry timed out). Likely the hub still starting up; exact settle time unknown. Handled by the reconnect loop (next attempt after 2 s succeeded).
 - Calibration via config (0x05/0x06) is sent by vudiald when set but untested on hardware; it is persistent on the dial.
 - Step 4 leftovers on hardware: calibration (0x05/0x06) and DIAL_POWER (0x0A) behaviour, incl. whether a rescan is needed after power-on.
+
+### Closed (2026-11-07)
+- Hub address-slot limit: verified up to 6 dials (all owned); device map reports 100 slots; real limit not testable with current hardware.
+- Two-new-dial provisioning collision: cause not investigated; unsupported, provision one new dial at a time (documented in README.md).
+- Intermittent timeout on first command after open: handled by the reconnect loop; settle time not measured.
+- Lost set command (0x13 at shutdown, 2026-11-06): mitigated by `PARK_ATTEMPTS` and the 30 s resend; monitor.
+- License: GPL-3.0-or-later.
 
 ## Project execution steps
 
@@ -235,3 +237,6 @@ All project execution steps are logged here. Once done, they are removed from th
 14. Address open questions.
 15. Create configuration examples (show how easing works, show how threshold works etc.)
 16. Expand sources and make their descriptions better.
+17. The color threshold functionality needs to be work as gradient between fixed color thresholds. value = 0 green, value > 20, value < 80 white This should result in gradient between values 0 and 20. Color should stay fixed white above 20 and below 80. Need some way of mixing and matching multiple of these configs on same dial, so it could be combined with value = 100 red. Then outliers in this example would color the dial.
+18. Make it possible to swap config between dials (usefull when dials are on fixed positions in a computer build)
+19. Make Code review with effort set to high.
