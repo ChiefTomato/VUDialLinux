@@ -137,6 +137,35 @@ pub enum Source {
     File { path: PathBuf },
 }
 
+impl Source {
+    /// Every `kind` as written in the config (serde tag), in the order the
+    /// TUI offers them.
+    pub const KINDS: &'static [&'static str] = &[
+        "cpu", "ram", "swap", "pressure", "disk", "diskio", "net", "temp", "fan", "power", "voltage", "current",
+        "gpu", "file",
+    ];
+
+    /// This source's `kind`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Source::Cpu {} => "cpu",
+            Source::Ram {} => "ram",
+            Source::Swap {} => "swap",
+            Source::Pressure { .. } => "pressure",
+            Source::Disk { .. } => "disk",
+            Source::Diskio { .. } => "diskio",
+            Source::Net { .. } => "net",
+            Source::Temp { .. } => "temp",
+            Source::Fan { .. } => "fan",
+            Source::Power { .. } => "power",
+            Source::Voltage { .. } => "voltage",
+            Source::Current { .. } => "current",
+            Source::Gpu { .. } => "gpu",
+            Source::File { .. } => "file",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetDirection {
@@ -573,6 +602,37 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
 
         let migrated = Config::parse(FULL).unwrap().to_toml().unwrap();
         assert!(migrated.contains("zones") && !migrated.contains("thresholds"), "{migrated}");
+    }
+
+    #[test]
+    fn source_kinds_match_serde() {
+        #[derive(Serialize)]
+        struct W {
+            source: Source,
+        }
+        let s = |v: &str| v.to_string();
+        let all = [
+            Source::Cpu {},
+            Source::Ram {},
+            Source::Swap {},
+            Source::Pressure { resource: PressureResource::Io, scope: PressureScope::Some, window: 10 },
+            Source::Disk { mount: "/".into() },
+            Source::Diskio { device: s("sda"), metric: DiskIoMetric::Read },
+            Source::Net { iface: s("eth0"), direction: NetDirection::Rx },
+            Source::Temp { sensor: s("x") },
+            Source::Fan { sensor: s("x") },
+            Source::Power { sensor: s("x") },
+            Source::Voltage { sensor: s("x") },
+            Source::Current { sensor: s("x") },
+            Source::Gpu { vendor: GpuVendor::Amd, index: 0, metric: GpuMetric::Load },
+            Source::File { path: "/x".into() },
+        ];
+        let kinds: Vec<&str> = all.iter().map(Source::kind).collect();
+        assert_eq!(kinds, Source::KINDS, "one example per kind, in KINDS order");
+        for src in all {
+            let toml = toml::to_string(&W { source: src.clone() }).unwrap();
+            assert!(toml.contains(&format!("kind = \"{}\"", src.kind())), "{toml}");
+        }
     }
 
     #[test]

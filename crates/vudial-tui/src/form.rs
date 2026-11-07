@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use vudial_core::config::{
     Color, DaemonConfig, DialConfig, DiskIoMetric, Easing, Face, GpuMetric, GpuVendor,
-    NetDirection, PressureResource, PressureScope, Range, Source, Zone,
+    NetDirection, PRESSURE_WINDOWS, PressureResource, PressureScope, Range, Source, Zone,
 };
 use vudial_core::source::hwmon::Channel;
 
@@ -209,7 +209,7 @@ impl Suggestions {
     }
 }
 
-/// Source kinds in cycling order, with the help shown on the Source field.
+/// Help shown on the Source field per kind (cycling order: `Source::KINDS`).
 const SOURCES: &[(&str, &str)] = &[
     ("cpu", "cpu: total CPU usage in % across all cores (sysinfo, from /proc/stat)."),
     ("ram", "ram: memory used in % of total (sysinfo)."),
@@ -262,7 +262,7 @@ struct SourceFields {
 impl SourceFields {
     fn from(source: &Source) -> Self {
         let mut f = SourceFields {
-            kind: "cpu",
+            kind: source.kind(),
             mount: "/".into(),
             iface: String::new(),
             dir: NetDirection::Rx.name(),
@@ -278,44 +278,32 @@ impl SourceFields {
             io_metric: DiskIoMetric::Read.name(),
         };
         match source {
-            Source::Cpu {} => f.kind = "cpu",
-            Source::Ram {} => f.kind = "ram",
-            Source::Swap {} => f.kind = "swap",
+            Source::Cpu {} | Source::Ram {} | Source::Swap {} => {}
             Source::Pressure { resource, scope, window } => {
-                f.kind = "pressure";
                 f.resource = resource.name();
                 f.scope = scope.name();
                 f.window = *window;
             }
-            Source::Disk { mount } => {
-                f.kind = "disk";
-                f.mount = mount.display().to_string();
-            }
+            Source::Disk { mount } => f.mount = mount.display().to_string(),
             Source::Diskio { device, metric } => {
-                f.kind = "diskio";
                 f.device = device.clone();
                 f.io_metric = metric.name();
             }
             Source::Net { iface, direction } => {
-                f.kind = "net";
                 f.iface = iface.clone();
                 f.dir = direction.name();
             }
-            Source::Temp { sensor } => (f.kind, f.sensor) = ("temp", sensor.clone()),
-            Source::Fan { sensor } => (f.kind, f.sensor) = ("fan", sensor.clone()),
-            Source::Power { sensor } => (f.kind, f.sensor) = ("power", sensor.clone()),
-            Source::Voltage { sensor } => (f.kind, f.sensor) = ("voltage", sensor.clone()),
-            Source::Current { sensor } => (f.kind, f.sensor) = ("current", sensor.clone()),
+            Source::Temp { sensor }
+            | Source::Fan { sensor }
+            | Source::Power { sensor }
+            | Source::Voltage { sensor }
+            | Source::Current { sensor } => f.sensor = sensor.clone(),
             Source::Gpu { vendor, index, metric } => {
-                f.kind = "gpu";
                 f.vendor = vendor.name();
                 f.index = *index;
                 f.metric = metric.name();
             }
-            Source::File { path } => {
-                f.kind = "file";
-                f.path = path.display().to_string();
-            }
+            Source::File { path } => f.path = path.display().to_string(),
         }
         f
     }
@@ -469,12 +457,12 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
             "How often the source is sampled and needle and backlight are updated, in ms (500 = twice a second). \
              At least the daemon's min interval. Shorter = more responsive, more bus time.",
         ),
-        Field::choice("source", "Source", src.kind, &SOURCES.iter().map(|(k, _)| *k).collect::<Vec<_>>(), "Left/Right: data source."),
+        Field::choice("source", "Source", src.kind, Source::KINDS, "Left/Right: data source."),
         Field::choice("resource", "Resource", src.resource, PressureResource::NAMES, "Resource whose stall time is shown.")
             .when("source", &["pressure"]),
         Field::choice("scope", "Scope", src.scope, PressureScope::NAMES, "some = at least one task stalled; full = all non-idle tasks stalled (not for cpu).")
             .when("source", &["pressure"]),
-        Field::choice("window", "Window (s)", &src.window.to_string(), &["10", "60", "300"], "Averaging window in seconds; longer = smoother.")
+        Field::choice("window", "Window (s)", &src.window.to_string(), &PRESSURE_WINDOWS.map(|w| w.to_string()).iter().map(String::as_str).collect::<Vec<_>>(), "Averaging window in seconds; longer = smoother.")
             .when("source", &["pressure"]),
         Field::text("mount", "Mount point", src.mount.clone(), "Absolute mount point, e.g. /.").when("source", &["disk"]),
         Field::text("device", "Block device", src.device.clone(), "Device name in /sys/block, e.g. nvme0n1 or sda; Left/Right: devices found.")
@@ -710,9 +698,7 @@ pub fn to_daemon(form: &Form) -> Result<DaemonConfig, String> {
 /// One-line description of a source, for the dial list.
 pub fn describe(source: &Source) -> String {
     match source {
-        Source::Cpu {} => "cpu".into(),
-        Source::Ram {} => "ram".into(),
-        Source::Swap {} => "swap".into(),
+        Source::Cpu {} | Source::Ram {} | Source::Swap {} => source.kind().into(),
         Source::Pressure { resource, scope, window } => {
             format!("pressure {} {} {window}s", resource.name(), scope.name())
         }
@@ -864,6 +850,25 @@ mod tests {
         f.move_cursor(1);
         assert_eq!(f.current().key, "resource");
         assert_eq!(f.help(), f.current().help);
+    }
+
+    #[test]
+    fn every_kind_has_help_and_round_trips() {
+        let help: Vec<&str> = SOURCES.iter().map(|(k, _)| *k).collect();
+        assert_eq!(help, Source::KINDS, "help per kind, same order");
+        let mut f = dial_form(&DialConfig::new(Source::Cpu {}), &Suggestions::default());
+        for kind in Source::KINDS {
+            f.set("source", kind);
+            // Fill required parameters so every kind builds.
+            for (k, v) in [("mount", "/"), ("device", "sda"), ("iface", "eth0"), ("path", "/x")] {
+                f.set(k, v);
+            }
+            for k in ["sensor", "fan_sensor", "power_sensor", "voltage_sensor", "current_sensor"] {
+                f.set(k, "chip x");
+            }
+            assert_eq!(to_source(&f).unwrap().kind(), *kind);
+        }
+        assert_eq!(f.fields.iter().find(|x| x.key == "window").unwrap().options, ["10", "60", "300"]);
     }
 
     #[test]
