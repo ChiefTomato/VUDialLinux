@@ -280,8 +280,34 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 | R8 | `vudial-tui/src/form.rs:261` | Enum ↔ string mappings (PressureResource, PressureScope, DiskIoMetric, GpuMetric, GpuVendor, NetDirection) are hand-written in 4+ places; `_ =>` fallbacks in `to_source` silently pick a default. | **Fixed 2026-11-07 (step 27)** as `name()` / `NAMES` / `ALL` / `FromStr` (macro `option_names!` in config.rs, test against serde). Also fixed: `describe` lowercased the interface name. Planned: one `as_str()` / `FromStr` per enum in vudial-core (names matching serde); use them in the TUI and `describe`; unknown strings become errors. |
 | R9 | `vudial-tui/src/form.rs:197` | `Suggestions::from_system` walks `/sys/class/hwmon` once per channel (5×). | **Fixed 2026-11-07 (step 28).** One pass collecting all channels per chip (`hwmon::all_sensors`), split by channel. Sensor lists on this machine unchanged (16 temp, 1 power, 2 voltage). |
 
+### Step 29 review (2026-11-07)
+
+`code-review` skill, level high, read-only. Target A: full current content of the 29 files under `crates/` not changed in the step 19 range (`95f943b~14..95f943b`). Target B: diff `12bfcc2..HEAD` (fix commits for R1–R9). All findings checked against the code by the main session. Fix steps 30–39 (target B first).
+
+| # | Where | Finding | Fix |
+|---|---|---|---|
+| R10 | `vudial-tui/src/app.rs:406, 642` | R3 incomplete: only the marked dial is checked on disk; whether the second dial has a config comes from the in-memory config, so prompt and message can say swap while a move happens (or the reverse). | Second `w` loads the disk config once; prompt and result message use it. Test with the second dial's config removed / added on disk. |
+| R11 | `vudiald/src/daemon.rs:424, 431, 740`, `vudial-core/src/error.rs:46` | Source errors shown as "source: source: …" (daemon adds the prefix that `Error::Source` already writes). | Daemon uses `e.to_string()`. Test: single prefix. |
+| R12 | `vudial-core/src/source/hwmon.rs:136` | R9 regression: `sensors(sys, channel)` scans all 5 channels and filters (~5× sysfs reads on open and re-resolve). | `scan(sys, channels)`; `sensors` scans one channel, `all_sensors` all five in one pass. |
+| R13 | `vudial-tui/src/form.rs:477` | R8 incomplete: source kind names hand-written in several places; window options copy `PRESSURE_WINDOWS`. | `SOURCE_KINDS` in core (tested against serde); TUI kind list, `to_source`, `describe` use it; window options from `PRESSURE_WINDOWS`. |
+| R14 | `vudial-tui/src/app.rs:418` | A config parse error makes the swap check report "has no config any more". | Report the load error. Test with a broken config file. |
+| R15 | `vudial-core/src/source/file.rs:86` | FIFO read loop has no per-sample bound: a writer keeping the FIFO full stalls the daemon loop and grows the buffer without limit. | At most 64 KiB per sample; the rest is read on the next sample. Test with a FIFO filled beyond the cap. |
+| R16 | `vudial-hw/examples/gap_test.rs:88` | `GAP_MS` has no effect: all commands used are `gap_free`. The 2026-11-05 "gap_test -- 5 100" result ran with 0 ms gap. | Example sleeps the gap itself; note added to the 2026-11-05 test-log entry. |
+| R17 | `vudial-hw/src/transport.rs:45` | An undecodable reply line fails the request before its command code is checked, so a corrupted late reply to another command aborts the current request. Not seen on hardware. | Skip undecodable lines until the timeout. Mock test: garbled line then valid reply → Ok. |
+| R18 | `vudial-hw/src/hub.rs:373` | Easing read accepts 17–19 data bytes (remainder of `as_chunks` ignored). | Require exactly 16 bytes. Mock test with 18 bytes → Malformed. |
+| R19 | `vudial-hw/examples/dial_ops.rs:86`, `eink_then_set.rs:25` | "white" backlight uses only W, which has no visible effect. | Use 255,255,255,0. |
+
 ## Project execution steps
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-29. Review the code not covered by the step 19 review (unchanged since `origin/main`), effort high.
+30. Fix review finding R10 (swap target checked on disk).
+31. Fix review finding R11 (double "source:" prefix).
+32. Fix review finding R12 (per-channel hwmon scan).
+33. Fix review finding R13 (source kind names, pressure windows).
+34. Fix review finding R14 (swap check hides config parse error).
+35. Fix review finding R15 (bounded FIFO read).
+36. Fix review finding R16 (gap_test GAP_MS, test-log note).
+37. Fix review finding R17 (skip undecodable reply lines).
+38. Fix review finding R18 (easing reply exactly 16 bytes).
+39. Fix review finding R19 (white backlight in examples).
