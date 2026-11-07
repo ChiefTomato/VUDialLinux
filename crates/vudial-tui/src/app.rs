@@ -526,7 +526,7 @@ impl App {
                     Ok(zone) => {
                         zones[z.selected] = zone;
                         form.set_zones(zones);
-                        self.message = format!("zone {} set; Esc back to the dial, Enter there saves", z.selected + 1);
+                        self.message = format!("zone {} set; Esc returns to the dial", z.selected + 1);
                     }
                     Err(e) => {
                         self.message = format!("zone not set: {e}");
@@ -543,7 +543,13 @@ impl App {
         let n = zones.len();
         let sel = z.selected;
         match k.code {
-            KeyCode::Esc => return None,
+            KeyCode::Esc => {
+                // Off the Zones row, so Enter in the dial form saves instead
+                // of reopening the zone list.
+                form.move_cursor(1);
+                self.message = "zones kept; Enter saves the dial, Esc discards all changes".into();
+                return None;
+            }
             KeyCode::Down | KeyCode::Char('j') if n > 0 => z.selected = (sel + 1) % n,
             KeyCode::Up | KeyCode::Char('k') if n > 0 => z.selected = (sel + n - 1) % n,
             KeyCode::Char('a') => {
@@ -1064,11 +1070,27 @@ mod zone_tests {
 
         press(&mut app, KeyCode::Esc); // back to the dial form
         assert!(matches!(app.mode, Mode::EditDial { zones: None, .. }));
-        press(&mut app, KeyCode::Down); // off the Zones row
         press(&mut app, KeyCode::Enter); // save
         assert!(matches!(app.mode, Mode::List), "{}", app.message);
         let c = Config::load(&app.paths.config).unwrap();
         assert_eq!(c.dials["AA"].zones.len(), 1);
+    }
+
+    #[test]
+    fn enter_after_leaving_zone_list_saves() {
+        let (mut app, _d) = setup("zones-enter");
+        open_zones_row(&mut app);
+        press(&mut app, KeyCode::Enter); // zone list
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Enter); // apply default zone
+        assert!(app.message.contains("Esc returns to the dial"), "{}", app.message);
+        press(&mut app, KeyCode::Esc); // back to the dial form
+        let Mode::EditDial { form, zones: None, .. } = &app.mode else { panic!("not in dial form") };
+        assert_ne!(form.current().key, "zones", "cursor moved off the Zones row");
+        assert!(app.message.contains("Enter saves the dial"), "{}", app.message);
+        press(&mut app, KeyCode::Enter); // save
+        assert!(matches!(app.mode, Mode::List), "{}", app.message);
+        assert_eq!(Config::load(&app.paths.config).unwrap().dials["AA"].zones.len(), 1);
     }
 
     #[test]
