@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use vudial_core::config::{Color, DialConfig};
 use vudial_core::source::{self, Sampler};
 use vudial_core::status::{DialStatus, HubStatus, ProvisionState, ProvisionStatus};
+use vudial_core::bus::{bus_load, bus_load_warning};
 use vudial_core::{Config, Status, face};
 use vudial_hw::hub::PROVISION_SETTLE;
 use vudial_hw::{EasingConfig, Error as HwError, Hub, Rgbw, Transport, eink};
@@ -43,31 +44,6 @@ pub const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// Provisioning rounds per request; one dial is added per round. Arbitrary:
 /// the real chain limit is unverified.
 pub const MAX_PROVISION_ROUNDS: usize = 100;
-
-/// Bus time per dial and interval when needle and backlight both change:
-/// two set commands at ~16 ms each (2026-11-05/06 measurements).
-pub const BUS_TIME_PER_DIAL: Duration = Duration::from_millis(32);
-
-/// Fraction of bus time the dials need: sum of `BUS_TIME_PER_DIAL / interval`.
-/// Above 1.0 the dials cannot all be updated on time.
-pub fn bus_load(intervals: impl IntoIterator<Item = Duration>) -> f64 {
-    intervals
-        .into_iter()
-        .map(|i| BUS_TIME_PER_DIAL.as_secs_f64() / i.as_secs_f64().max(f64::EPSILON))
-        .sum()
-}
-
-/// Warning for a bus load above 1.0, or `None`.
-pub fn bus_load_warning(dials: usize, load: f64) -> Option<String> {
-    (load > 1.0).then(|| {
-        format!(
-            "bus budget exceeded: {dials} dials need {:.0}% of bus time \
-             (~{} ms per dial per interval); updates will lag, raise interval_ms",
-            load * 100.0,
-            BUS_TIME_PER_DIAL.as_millis()
-        )
-    })
-}
 
 /// Line to log after a config apply, given the warning logged last time
 /// (`last`, updated here) and the current one: the warning when it is new
@@ -870,21 +846,6 @@ mod tests {
         assert_eq!(budget_message(&mut last, w("over B"), 1.5), w("over B"), "changed: again");
         assert_eq!(budget_message(&mut last, None, 0.38), w("bus budget OK again (38% of bus time)"));
         assert_eq!(budget_message(&mut last, None, 0.38), None, "OK line once");
-    }
-
-    #[test]
-    fn bus_load_sums_dials() {
-        let ms = Duration::from_millis;
-        assert_eq!(bus_load([]), 0.0);
-        assert!((bus_load([ms(320)]) - 0.1).abs() < 1e-9);
-        // 6 dials at 192 ms: exactly the budget, no warning.
-        let load = bus_load([ms(192); 6]);
-        assert!((load - 1.0).abs() < 1e-9);
-        assert_eq!(bus_load_warning(6, load), None);
-        // Mixed: 4 at 100 ms (1.28) is over budget.
-        let load = bus_load([ms(100), ms(100), ms(100), ms(100), ms(1000)]);
-        let w = bus_load_warning(5, load).unwrap();
-        assert!(w.starts_with("bus budget exceeded: 5 dials need 131% of bus time"), "{w}");
     }
 
     #[test]

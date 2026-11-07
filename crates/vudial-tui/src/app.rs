@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use vudial_core::bus::{BUS_TIME_PER_DIAL, bus_load};
 use vudial_core::color::{color_at, top_zone};
 use vudial_core::config::{Color, DEFAULT_INTERVAL_MS, DialConfig, Range, Source, Zone};
 use vudial_core::face::format_value;
@@ -695,20 +696,17 @@ impl App {
     }
 }
 
-/// Bus time per dial update assumed by vudiald (`daemon::BUS_TIME_PER_DIAL`:
-/// needle + backlight, ~16 ms each, judgement from the 2026-11-06 test).
-const BUS_MS_PER_UPDATE: f64 = 32.0;
-
 fn interval_line(value: &str, min_ms: u64) -> String {
     let Ok(ms) = value.parse::<u64>() else { return "Interval: a whole number of ms".into() };
     if ms < min_ms {
         return format!("Interval: below the daemon's min interval ({min_ms} ms): not saved");
     }
     format!(
-        "Interval: updates every {} s ({} per minute); this dial uses ≈{:.0} % of bus time (32 ms per update, daemon estimate)",
+        "Interval: updates every {} s ({} per minute); this dial uses ≈{:.0} % of bus time ({} ms per update, daemon estimate)",
         format_value(ms as f64 / 1000.0),
         format_value(60_000.0 / ms as f64),
-        BUS_MS_PER_UPDATE / ms as f64 * 100.0
+        bus_load([Duration::from_millis(ms)]) * 100.0,
+        BUS_TIME_PER_DIAL.as_millis()
     )
 }
 

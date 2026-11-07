@@ -99,7 +99,7 @@ The Code should be structed in a way where the actual hardware calls are maintai
 Cargo.toml            (workspace)
 crates/
   vudial-hw/          protocol framing, command set, Transport trait, serial transport, mock transport, image packing
-  vudial-core/        config schema (TOML), status file schema, data sources, face renderer
+  vudial-core/        config schema (TOML), status file schema, data sources, face renderer, colour zones, bus budget
   vudiald/            daemon binary: hub ownership, discovery, per-dial schedulers, config watch, status writer, hot-plug
   vudial-tui/         TUI binary: dial list from status, per-dial config editor, writes config
 dist/
@@ -275,7 +275,7 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 | R3 | `vudial-tui/src/app.rs:389` | `swap_mark` is not cleared or revalidated when the marked dial's config is removed (`x`, `r`, external edit): the prompt can say "Swap" while a move happens, or report a swap that changed nothing. | **Fixed 2026-11-07 (step 22).** Clear the mark on `x` and `r`; on the second `w`, check the marked UID still has a config (else clear and report). Tests for both paths. |
 | R4 | `vudial-core/src/source/system.rs:89` | Swap returns `None` while total swap is 0; after `swapoff` the dial keeps its last needle and colour and the status shows no error. | **Fixed 2026-11-07 (step 23).** Return an error "no swap configured" so the status shows it; update the help text. Test with total 0. |
 | R5 | `vudiald/src/daemon.rs:234` | The bus-budget warning is printed on every config apply, including each reload and rediscovery (pre-existing behaviour). | **Fixed 2026-11-07 (step 24).** Log only when the computed load changes (keep last value in the session). Test: two applies with the same load → one warning. |
-| R6 | `vudial-tui/src/app.rs:656` | `BUS_MS_PER_UPDATE = 32.0` hand-copies `daemon::BUS_TIME_PER_DIAL`. | Move `BUS_TIME_PER_DIAL` and `bus_load` to `vudial-core`; use them in vudiald and the TUI. |
+| R6 | `vudial-tui/src/app.rs:656` | `BUS_MS_PER_UPDATE = 32.0` hand-copies `daemon::BUS_TIME_PER_DIAL`. | **Fixed 2026-11-07 (step 25).** Move `BUS_TIME_PER_DIAL` and `bus_load` to `vudial-core`; use them in vudiald and the TUI. |
 | R7 | `vudial-tui/src/ui.rs:171` | The zone-list swatch always emits 24-bit colour; the colour strip is gated on `truecolor()`. | Show the swatch only when `truecolor()`; otherwise leave the column empty. |
 | R8 | `vudial-tui/src/form.rs:261` | Enum ↔ string mappings (PressureResource, PressureScope, DiskIoMetric, GpuMetric, GpuVendor, NetDirection) are hand-written in 4+ places; `_ =>` fallbacks in `to_source` silently pick a default. | One `as_str()` / `FromStr` per enum in vudial-core (names matching serde); use them in the TUI and `describe`; unknown strings become errors. |
 | R9 | `vudial-tui/src/form.rs:197` | `Suggestions::from_system` walks `/sys/class/hwmon` once per channel (5×). | One pass collecting all channels per chip (`hwmon::all_sensors`), split by channel. |
@@ -284,7 +284,6 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-25. Fix review finding R6 (bus time constant into vudial-core).
 26. Fix review finding R7 (swatch without 24-bit colour).
 27. Fix review finding R8 (enum name mappings).
 28. Fix review finding R9 (single hwmon pass).
