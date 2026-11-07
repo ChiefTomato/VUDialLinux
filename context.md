@@ -245,7 +245,6 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-14. Address open questions.
 15. Create configuration examples (show how easing works, show how threshold works etc.)
 16. Expand sources and make their descriptions better.
 17. The color threshold functionality needs to be work as gradient between fixed color thresholds. value = 0 green, value > 20, value < 80 white This should result in gradient between values 0 and 20. Color should stay fixed white above 20 and below 80. Need some way of mixing and matching multiple of these configs on same dial, so it could be combined with value = 100 red. Then outliers in this example would color the dial.
