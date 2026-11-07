@@ -397,6 +397,9 @@ impl App {
                 self.swap_mark = Some(uid);
             }
             Some(m) if m == uid => self.message = "swap cancelled".into(),
+            Some(m) if !self.has_config_on_disk(&m) => {
+                self.message = format!("swap cancelled: {} has no config any more", self.dial_label(&m));
+            }
             Some(m) => {
                 let (a, b) = (self.dial_label(&m), self.dial_label(&uid));
                 let prompt = if self.config.dials.contains_key(&uid) {
@@ -408,6 +411,12 @@ impl App {
             }
         }
         Mode::List
+    }
+
+    /// The dial has a config in memory and in the file on disk.
+    fn has_config_on_disk(&self, uid: &str) -> bool {
+        self.config.dials.contains_key(uid)
+            && load_config(&self.paths.config).is_ok_and(|c| c.dials.contains_key(uid))
     }
 
     pub fn key(&mut self, k: KeyEvent) {
@@ -453,7 +462,11 @@ impl App {
                 let prompt = "Provision new dials? Registers unprovisioned dials on the hub (changes hub state; dial updates pause ~2 s per new dial). (y/n)".into();
                 return Mode::Confirm { action: Action::Provision, prompt };
             }
-            KeyCode::Char('r') => self.reload_config(),
+            KeyCode::Char('r') => {
+                // The config may have changed on disk: a mark may be stale.
+                self.swap_mark = None;
+                self.reload_config();
+            }
             _ => {}
         }
         Mode::List
@@ -614,14 +627,31 @@ impl App {
                     Action::Remove(uid) => match self.save_with(|c| {
                         c.dials.remove(&uid);
                     }) {
-                        Ok(()) => self.message = format!("dial {uid} removed from config"),
+                        Ok(()) => {
+                            if self.swap_mark.as_deref() == Some(uid.as_str()) {
+                                self.swap_mark = None;
+                            }
+                            self.message = format!("dial {uid} removed from config");
+                        }
                         Err(e) => self.message = format!("not removed: {e}"),
                     },
                     Action::Provision => self.request_provision(),
-                    Action::Swap(a, b) => match self.save_with(|c| swap_configs(c, &a, &b)) {
-                        Ok(()) => self.message = format!("configs of {a} and {b} swapped; vudiald reloads both"),
-                        Err(e) => self.message = format!("not swapped: {e}"),
-                    },
+                    Action::Swap(a, b) => {
+                        let (la, lb) = (self.dial_label(&a), self.dial_label(&b));
+                        let moved = !self.config.dials.contains_key(&b);
+                        let r = self.try_save_with(|c| {
+                            if !c.dials.contains_key(&a) {
+                                return Err(format!("{la} has no config any more"));
+                            }
+                            swap_configs(c, &a, &b);
+                            Ok(())
+                        });
+                        self.message = match r {
+                            Ok(()) if moved => format!("config of {la} moved to {lb}; vudiald reloads both"),
+                            Ok(()) => format!("{la} ⇄ {lb} swapped; vudiald reloads both"),
+                            Err(e) => format!("swap cancelled: {e}"),
+                        };
+                    }
                 }
                 Mode::List
             }
@@ -636,8 +666,16 @@ impl App {
     /// Apply `change` to the config on disk (so edits made elsewhere are
     /// kept), validate and save it atomically.
     fn save_with(&mut self, change: impl FnOnce(&mut Config)) -> Result<(), String> {
+        self.try_save_with(|c| {
+            change(c);
+            Ok(())
+        })
+    }
+
+    /// As [`Self::save_with`]; nothing is saved when `change` fails.
+    fn try_save_with(&mut self, change: impl FnOnce(&mut Config) -> Result<(), String>) -> Result<(), String> {
         let mut c = load_config(&self.paths.config).map_err(|e| format!("config on disk: {e}"))?;
-        change(&mut c);
+        change(&mut c)?;
         c.save(&self.paths.config).map_err(|e| e.to_string())?;
         self.config = c;
         Ok(())
@@ -1165,6 +1203,7 @@ mod swap_tests {
         let Mode::Confirm { prompt, .. } = &app.mode else { panic!("no confirm") };
         assert!(prompt.starts_with("Swap the configs of dial 0 (CPU) and dial 1 (RAM)?"), "{prompt}");
         press(&mut app, KeyCode::Char('y'));
+        assert_eq!(app.message, "dial 0 (CPU) ⇄ dial 1 (RAM) swapped; vudiald reloads both");
         let c = on_disk(&app);
         assert_eq!((c.dials["AA"].name.as_str(), c.dials["BB"].name.as_str()), ("RAM", "CPU"));
         assert_eq!(c.dials["AA"].source, Source::Ram {});
@@ -1183,6 +1222,7 @@ mod swap_tests {
         let Mode::Confirm { prompt, .. } = &app.mode else { panic!("no confirm") };
         assert!(prompt.starts_with("Move the config of dial 0 (CPU) to dial 1 (not configured)?"), "{prompt}");
         press(&mut app, KeyCode::Char('y'));
+        assert_eq!(app.message, "config of dial 0 (CPU) moved to dial 1 (not configured); vudiald reloads both");
         let c = on_disk(&app);
         assert!(!c.dials.contains_key("AA"));
         assert_eq!(c.dials["BB"].name, "CPU");
@@ -1200,6 +1240,62 @@ mod swap_tests {
         assert!(prompt.contains("dial CC (OLD)"), "{prompt}");
         press(&mut app, KeyCode::Char('y'));
         assert_eq!(on_disk(&app).dials["AA"].name, "OLD");
+    }
+
+    fn remove_on_disk(app: &App, uid: &str) {
+        let mut c = on_disk(app);
+        c.dials.remove(uid);
+        c.save(&app.paths.config).unwrap();
+    }
+
+    #[test]
+    fn remove_clears_mark() {
+        let (mut app, _d) = setup("swap-x");
+        with_config(&mut app, &[("AA", named("CPU", Source::Cpu {})), ("BB", named("RAM", Source::Ram {}))]);
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.swap_mark.is_none() && !app.rows()[0].marked);
+    }
+
+    #[test]
+    fn reload_clears_mark() {
+        let (mut app, _d) = setup("swap-r");
+        with_config(&mut app, &[("AA", named("CPU", Source::Cpu {})), ("BB", named("RAM", Source::Ram {}))]);
+        press(&mut app, KeyCode::Char('w'));
+        remove_on_disk(&app, "AA");
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.swap_mark.is_none());
+    }
+
+    #[test]
+    fn mark_removed_outside_cancels_second_w() {
+        let (mut app, _d) = setup("swap-stale");
+        with_config(&mut app, &[("AA", named("CPU", Source::Cpu {})), ("BB", named("RAM", Source::Ram {}))]);
+        press(&mut app, KeyCode::Char('w'));
+        remove_on_disk(&app, "AA"); // no reload
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('w'));
+        assert!(matches!(app.mode, Mode::List), "no prompt");
+        assert!(app.message.starts_with("swap cancelled: dial 0 (CPU) has no config any more"), "{}", app.message);
+        assert!(app.swap_mark.is_none());
+        assert_eq!(on_disk(&app).dials["BB"].name, "RAM");
+    }
+
+    #[test]
+    fn config_removed_before_confirm_saves_nothing() {
+        let (mut app, _d) = setup("swap-confirm");
+        with_config(&mut app, &[("AA", named("CPU", Source::Cpu {})), ("BB", named("RAM", Source::Ram {}))]);
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('w'));
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        remove_on_disk(&app, "AA");
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.message.starts_with("swap cancelled: dial 0 (CPU) has no config any more"), "{}", app.message);
+        let c = on_disk(&app);
+        assert!(!c.dials.contains_key("AA"));
+        assert_eq!(c.dials["BB"].name, "RAM", "BB not moved to AA");
     }
 
     #[test]
