@@ -5,9 +5,11 @@
 //! and backlight off.
 //!
 //! Image kinds: sparse (white with N black bars), dense (black with N white
-//! bars); N = trial number. Delays → colour: 0 s red (control, failed on
-//! 2026-11-05), 0.1 s green, 0.2 s blue, 0.3 s yellow, 0.4 s cyan,
-//! 0.5 s magenta. Overwrites the face of the dial.
+//! bars); N = trial number. Delays → colour: 0 s yellow (control, failed on
+//! 2026-11-05), 0.1 s cyan, 0.2 s magenta, 0.3 s white, 0.4 s orange,
+//! 0.5 s purple. Every colour has at least two channels or one at 255: a
+//! single channel at 60 is not visible (2026-11-07). Overwrites the face of
+//! the dial.
 //!
 //! Usage: cargo run -p vudial-hw --example eink_settle_sweep -- [INDEX]
 //!
@@ -22,12 +24,12 @@ use vudial_hw::eink::{self, HEIGHT, WIDTH};
 use vudial_hw::{Hub, Rgbw, SerialTransport};
 
 const DELAYS: [(f32, &str, Rgbw); 6] = [
-    (0.0, "red", Rgbw::new(60, 0, 0, 0)),
-    (0.1, "green", Rgbw::new(0, 60, 0, 0)),
-    (0.2, "blue", Rgbw::new(0, 0, 60, 0)),
-    (0.3, "yellow", Rgbw::new(60, 60, 0, 0)),
-    (0.4, "cyan", Rgbw::new(0, 60, 60, 0)),
-    (0.5, "magenta", Rgbw::new(60, 0, 60, 0)),
+    (0.0, "yellow", Rgbw::new(120, 120, 0, 0)),
+    (0.1, "cyan", Rgbw::new(0, 120, 120, 0)),
+    (0.2, "magenta", Rgbw::new(120, 0, 120, 0)),
+    (0.3, "white", Rgbw::new(120, 120, 120, 0)),
+    (0.4, "orange", Rgbw::new(255, 128, 0, 0)),
+    (0.5, "purple", Rgbw::new(128, 0, 255, 0)),
 ];
 
 fn main() -> ExitCode {
