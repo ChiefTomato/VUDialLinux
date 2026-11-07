@@ -83,7 +83,7 @@ fn run<T: Transport>(hub: &mut Hub<T>, dials: &[u8]) -> vudial_hw::Result<()> {
             ("red", Rgbw::new(255, 0, 0, 0)),
             ("green", Rgbw::new(0, 255, 0, 0)),
             ("blue", Rgbw::new(0, 0, 255, 0)),
-            ("white", Rgbw::new(0, 0, 0, 255)),
+            ("white", Rgbw::new(255, 255, 255, 0)), // RGB: W has no visible effect
             ("off", Rgbw::OFF),
         ] {
             hub.set_backlight(i, c)?;

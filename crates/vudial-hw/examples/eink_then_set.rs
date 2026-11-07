@@ -22,7 +22,7 @@ const TRIALS: [(f32, &str, Rgbw); 5] = [
     (0.0, "red", Rgbw::new(60, 0, 0, 0)),
     (0.5, "green", Rgbw::new(0, 60, 0, 0)),
     (1.0, "blue", Rgbw::new(0, 0, 60, 0)),
-    (2.0, "white", Rgbw::new(0, 0, 0, 60)),
+    (2.0, "white", Rgbw::new(60, 60, 60, 0)), // RGB: W has no visible effect
     (3.0, "yellow", Rgbw::new(60, 60, 0, 0)),
 ];
 

@@ -295,10 +295,8 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 | R16 | `vudial-hw/examples/gap_test.rs:88` | `GAP_MS` has no effect: all commands used are `gap_free`. The 2026-11-05 "gap_test -- 5 100" result ran with 0 ms gap. | **Fixed 2026-11-07 (step 36).** Example sleeps the gap itself; note added to the 2026-11-05 test-log entry. |
 | R17 | `vudial-hw/src/transport.rs:45` | An undecodable reply line fails the request before its command code is checked, so a corrupted late reply to another command aborts the current request. Not seen on hardware. | **Fixed 2026-11-07 (step 37).** Skip undecodable lines until the timeout. Mock test: garbled line then valid reply → Ok. |
 | R18 | `vudial-hw/src/hub.rs:373` | Easing read accepts 17–19 data bytes (remainder of `as_chunks` ignored). | **Fixed 2026-11-07 (step 38).** Require exactly 16 bytes. Mock test with 18 bytes → Malformed. |
-| R19 | `vudial-hw/examples/dial_ops.rs:86`, `eink_then_set.rs:25` | "white" backlight uses only W, which has no visible effect. | Use 255,255,255,0. |
+| R19 | `vudial-hw/examples/dial_ops.rs:86`, `eink_then_set.rs:25` | "white" backlight uses only W, which has no visible effect. | **Fixed 2026-11-07 (step 39).** Use 255,255,255,0. |
 
 ## Project execution steps
 
 All project execution steps are logged here. Once done, they are removed from the list.
-
-39. Fix review finding R19 (white backlight in examples).
