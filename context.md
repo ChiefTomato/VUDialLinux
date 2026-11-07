@@ -264,8 +264,33 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - Easing writes (0x14–0x17) with reply matching: 24/24 OK on 6 dials (2026-11-07).
 - DIAL_POWER (0x0A): off/on returns OK, needles respond after power-on without a rescan (2026-11-07). Visible effect of power off not determined (colours were below visibility).
 
+## Code review (2026-11-07)
+
+Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope actually reviewed: `git diff origin/main...HEAD -- crates/` (14 unpushed commits, 24 files); code unchanged since `origin/main` was not reviewed. Read-only; no fixes applied yet. Fix steps are in Project execution steps (20–29).
+
+| # | Where | Finding | Fix |
+|---|---|---|---|
+| R1 | `vudial-core/src/source/diskio.rs:44`, `net.rs` (same pattern) | `new()` stores a baseline sample and both callers sample again immediately, so the first value is a rate over microseconds (busy clamps to 100 %, read/write spikes or 0). Contradicts the help text "No value on the first sample". | `new()` checks the file is readable without storing the baseline; first `sample()` returns `None`. Same for `net`. Regression test: open + immediate sample → `None`. |
+| R2 | `vudial-tui/src/app.rs:529` | After a zone is applied the message says "Esc back to the dial, Enter there saves", but the cursor is still on the Zones row and Enter reopens the zone list: following the message loops. | On leaving the zone list move the cursor to the next visible field; message "Enter saves the dial". Test: add zone, Esc, Enter → saved. |
+| R3 | `vudial-tui/src/app.rs:389` | `swap_mark` is not cleared or revalidated when the marked dial's config is removed (`x`, `r`, external edit): the prompt can say "Swap" while a move happens, or report a swap that changed nothing. | Clear the mark on `x` and `r`; on the second `w`, check the marked UID still has a config (else clear and report). Tests for both paths. |
+| R4 | `vudial-core/src/source/system.rs:89` | Swap returns `None` while total swap is 0; after `swapoff` the dial keeps its last needle and colour and the status shows no error. | Return an error "no swap configured" so the status shows it; update the help text. Test with total 0. |
+| R5 | `vudiald/src/daemon.rs:234` | The bus-budget warning is printed on every config apply, including each reload and rediscovery (pre-existing behaviour). | Log only when the computed load changes (keep last value in the session). Test: two applies with the same load → one warning. |
+| R6 | `vudial-tui/src/app.rs:656` | `BUS_MS_PER_UPDATE = 32.0` hand-copies `daemon::BUS_TIME_PER_DIAL`. | Move `BUS_TIME_PER_DIAL` and `bus_load` to `vudial-core`; use them in vudiald and the TUI. |
+| R7 | `vudial-tui/src/ui.rs:171` | The zone-list swatch always emits 24-bit colour; the colour strip is gated on `truecolor()`. | Show the swatch only when `truecolor()`; otherwise leave the column empty. |
+| R8 | `vudial-tui/src/form.rs:261` | Enum ↔ string mappings (PressureResource, PressureScope, DiskIoMetric, GpuMetric, GpuVendor, NetDirection) are hand-written in 4+ places; `_ =>` fallbacks in `to_source` silently pick a default. | One `as_str()` / `FromStr` per enum in vudial-core (names matching serde); use them in the TUI and `describe`; unknown strings become errors. |
+| R9 | `vudial-tui/src/form.rs:197` | `Suggestions::from_system` walks `/sys/class/hwmon` once per channel (5×). | One pass collecting all channels per chip (`hwmon::all_sensors`), split by channel. |
+
 ## Project execution steps
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-19. Make Code review with effort set to high.
+20. Fix review finding R1 (diskio/net first sample).
+21. Fix review finding R2 (zone list Enter loop).
+22. Fix review finding R3 (stale swap mark).
+23. Fix review finding R4 (swap source silent after swapoff).
+24. Fix review finding R5 (repeated bus-budget warning).
+25. Fix review finding R6 (bus time constant into vudial-core).
+26. Fix review finding R7 (swatch without 24-bit colour).
+27. Fix review finding R8 (enum name mappings).
+28. Fix review finding R9 (single hwmon pass).
+29. Review the code not covered by the step 19 review (unchanged since `origin/main`), effort high.
