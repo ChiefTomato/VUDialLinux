@@ -291,7 +291,7 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 | R12 | `vudial-core/src/source/hwmon.rs:136` | R9 regression: `sensors(sys, channel)` scans all 5 channels and filters (~5× sysfs reads on open and re-resolve). | **Fixed 2026-11-07 (step 32).** `scan(sys, channels)`; `sensors` scans one channel, `all_sensors` all five in one pass. |
 | R13 | `vudial-tui/src/form.rs:477` | R8 incomplete: source kind names hand-written in several places; window options copy `PRESSURE_WINDOWS`. | **Fixed 2026-11-07 (step 33).** `SOURCE_KINDS` in core (tested against serde); TUI kind list, `to_source`, `describe` use it; window options from `PRESSURE_WINDOWS`. |
 | R14 | `vudial-tui/src/app.rs:418` | A config parse error makes the swap check report "has no config any more". | **Fixed 2026-11-07 (step 30).** Report the load error. Test with a broken config file. |
-| R15 | `vudial-core/src/source/file.rs:86` | FIFO read loop has no per-sample bound: a writer keeping the FIFO full stalls the daemon loop and grows the buffer without limit. | At most 64 KiB per sample; the rest is read on the next sample. Test with a FIFO filled beyond the cap. |
+| R15 | `vudial-core/src/source/file.rs:86` | FIFO read loop has no per-sample bound: a writer keeping the FIFO full stalls the daemon loop and grows the buffer without limit. | **Fixed 2026-11-07 (step 35).** At most 64 KiB per sample; the rest is read on the next sample. Test with a FIFO filled beyond the cap. |
 | R16 | `vudial-hw/examples/gap_test.rs:88` | `GAP_MS` has no effect: all commands used are `gap_free`. The 2026-11-05 "gap_test -- 5 100" result ran with 0 ms gap. | Example sleeps the gap itself; note added to the 2026-11-05 test-log entry. |
 | R17 | `vudial-hw/src/transport.rs:45` | An undecodable reply line fails the request before its command code is checked, so a corrupted late reply to another command aborts the current request. Not seen on hardware. | Skip undecodable lines until the timeout. Mock test: garbled line then valid reply → Ok. |
 | R18 | `vudial-hw/src/hub.rs:373` | Easing read accepts 17–19 data bytes (remainder of `as_chunks` ignored). | Require exactly 16 bytes. Mock test with 18 bytes → Malformed. |
@@ -301,7 +301,6 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-35. Fix review finding R15 (bounded FIFO read).
 36. Fix review finding R16 (gap_test GAP_MS, test-log note).
 37. Fix review finding R17 (skip undecodable reply lines).
 38. Fix review finding R18 (easing reply exactly 16 bytes).

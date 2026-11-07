@@ -17,6 +17,9 @@ use crate::error::Result;
 const MAX_FILE_READ: u64 = 4096;
 /// Longest FIFO line accepted.
 const MAX_LINE: usize = 4096;
+/// Bytes read from a FIFO per sample. A writer that keeps the FIFO full
+/// cannot hold the caller in the read loop; the rest is read next sample.
+const MAX_FIFO_READ: usize = 64 * 1024;
 
 fn parse(line: &[u8], path: &Path) -> Result<Option<f64>> {
     let s = String::from_utf8_lossy(line);
@@ -67,6 +70,8 @@ struct Fifo {
     file: File,
     buf: Vec<u8>,
     last: Option<f64>,
+    /// Bytes read by the last sample (at most `MAX_FIFO_READ`).
+    read_last: usize,
 }
 
 impl Fifo {
@@ -78,15 +83,19 @@ impl Fifo {
             .custom_flags(libc::O_NONBLOCK)
             .open(path)
             .map_err(|e| source_err(format!("{}: {e}", path.display())))?;
-        Ok(Fifo { file, buf: Vec::new(), last: None })
+        Ok(Fifo { file, buf: Vec::new(), last: None, read_last: 0 })
     }
 
     fn sample(&mut self, path: &Path) -> Result<Option<f64>> {
         let mut chunk = [0u8; 4096];
-        loop {
+        self.read_last = 0;
+        while self.read_last < MAX_FIFO_READ {
             match self.file.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    self.read_last += n;
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(source_err(format!("{}: {e}", path.display()))),
@@ -188,6 +197,38 @@ mod tests {
         assert!(s.sample().is_err());
         w.write_all(b"5\n").unwrap();
         assert_eq!(s.sample().unwrap(), Some(5.0), "recovers after a bad line");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn fifo_read_is_bounded_per_sample() {
+        let d = dir("file-fifo-flood");
+        let p = d.join("fifo");
+        mkfifo(&p);
+        let mut s = ValueFile::new(&p);
+        assert_eq!(s.sample().unwrap(), None);
+        // A writer with far more data than one sample may read.
+        let wp = p.clone();
+        let writer = std::thread::spawn(move || {
+            let mut w = OpenOptions::new().write(true).open(&wp).unwrap();
+            w.write_all(&b"1\n".repeat(128 * 1024)).unwrap();
+            w.write_all(b"7\n").unwrap();
+        });
+        let mut samples = 0;
+        loop {
+            let v = s.sample().unwrap();
+            let f = s.fifo.as_ref().unwrap();
+            assert!(f.read_last <= MAX_FIFO_READ, "read {} bytes", f.read_last);
+            assert!(f.buf.len() <= MAX_LINE, "buffer {} bytes", f.buf.len());
+            samples += 1;
+            if v == Some(7.0) {
+                break;
+            }
+            assert!(samples < 1000, "value 7 never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(samples >= 4, "256 KiB needs several samples, took {samples}");
+        writer.join().unwrap();
         fs::remove_dir_all(&d).unwrap();
     }
 
