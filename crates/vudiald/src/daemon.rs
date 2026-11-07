@@ -69,6 +69,20 @@ pub fn bus_load_warning(dials: usize, load: f64) -> Option<String> {
     })
 }
 
+/// Line to log after a config apply, given the warning logged last time
+/// (`last`, updated here) and the current one: the warning when it is new
+/// or changed, one "OK again" line when the load drops back within budget,
+/// else nothing.
+pub fn budget_message(last: &mut Option<String>, warning: Option<String>, load: f64) -> Option<String> {
+    let out = match (&*last, &warning) {
+        (prev, Some(w)) if prev.as_ref() != Some(w) => Some(w.clone()),
+        (Some(_), None) => Some(format!("bus budget OK again ({:.0}% of bus time)", load * 100.0)),
+        _ => None,
+    };
+    *last = warning;
+    out
+}
+
 /// Error for dials that were on the bus before provisioning and are gone
 /// after it. With 2 new dials attached, one request gave them addresses of
 /// existing dials, which then dropped off the bus (2026-11-06).
@@ -159,6 +173,8 @@ pub struct Session<T: Transport> {
     next_probe: Instant,
     provision_settle: Duration,
     faces: Faces,
+    /// Bus-budget warning logged last; logged again only when it changes.
+    budget_warning: Option<String>,
 }
 
 impl<T: Transport> Session<T> {
@@ -175,6 +191,7 @@ impl<T: Transport> Session<T> {
             next_probe: now + PROBE_INTERVAL,
             provision_settle: PROVISION_SETTLE,
             faces,
+            budget_warning: None,
         };
         d.discover()?;
         d.apply_config(config, now)?;
@@ -232,8 +249,9 @@ impl<T: Transport> Session<T> {
             }
         }
         let load = bus_load(self.dials.values().map(|d| d.interval));
-        if let Some(w) = bus_load_warning(self.dials.len(), load) {
-            eprintln!("{w}");
+        let warning = bus_load_warning(self.dials.len(), load);
+        if let Some(line) = budget_message(&mut self.budget_warning, warning, load) {
+            eprintln!("{line}");
         }
         self.config = config;
         self.dirty = true;
@@ -840,6 +858,18 @@ mod tests {
             .iter()
             .map(|w| String::from_utf8_lossy(w).trim_end().to_string())
             .collect()
+    }
+
+    #[test]
+    fn budget_message_only_on_change() {
+        let mut last = None;
+        let w = |s: &str| Some(s.to_string());
+        assert_eq!(budget_message(&mut last, None, 0.4), None, "never over: silent");
+        assert_eq!(budget_message(&mut last, w("over A"), 1.3), w("over A"));
+        assert_eq!(budget_message(&mut last, w("over A"), 1.3), None, "same warning: once");
+        assert_eq!(budget_message(&mut last, w("over B"), 1.5), w("over B"), "changed: again");
+        assert_eq!(budget_message(&mut last, None, 0.38), w("bus budget OK again (38% of bus time)"));
+        assert_eq!(budget_message(&mut last, None, 0.38), None, "OK line once");
     }
 
     #[test]
