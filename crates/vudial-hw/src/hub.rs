@@ -369,8 +369,8 @@ impl<T: Transport> Hub<T> {
     /// dial step, dial period, backlight step, backlight period.
     pub fn easing_config(&mut self, index: u8) -> Result<EasingConfig> {
         let f = self.request(Command::GetEasingConfig, DataType::SingleValue, vec![index])?;
-        let (words, _) = f.data.as_chunks::<4>();
-        let [a, b, c, d] = words else {
+        let (words, rest) = f.data.as_chunks::<4>();
+        let ([a, b, c, d], []) = (words, rest) else {
             return Err(Error::Malformed("easing config is not 16 bytes"));
         };
         Ok(EasingConfig {
@@ -724,6 +724,14 @@ mod tests {
     fn easing_config_rejects_short_reply() {
         let mut m = MockTransport::new();
         m.reply_line(b"<1802000400000002\r\n");
+        assert!(matches!(hub(m).easing_config(0), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn easing_config_rejects_long_reply() {
+        // 18 data bytes: four words plus two extra bytes.
+        let mut m = MockTransport::new();
+        m.reply_line(b"<180200120000000200000032000000050000000000FF\r\n");
         assert!(matches!(hub(m).easing_config(0), Err(Error::Malformed(_))));
     }
 
