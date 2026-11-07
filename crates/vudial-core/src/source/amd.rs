@@ -1,12 +1,14 @@
 //! AMD GPU metrics from amdgpu sysfs under `/sys/class/drm/cardN/device`.
 //!
-//! `gpu_busy_percent` is in %, `mem_info_vram_{used,total}` in bytes, the
-//! hwmon `temp1_input` (die temperature) in millidegrees.
+//! `gpu_busy_percent` is in %, `mem_info_vram_{used,total}` in bytes. From
+//! the card's hwmon: `temp1_input` (die temperature) in m°C, `power1_input`
+//! or `power1_average` in µW (on APUs it includes the CPU), `fan1_input` in
+//! RPM. Source: https://docs.kernel.org/gpu/amdgpu/thermal.html
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::hwmon::numbered;
+use super::hwmon::{Channel, channel_file, numbered};
 use super::{Sampler, ratio_percent, read_f64, source_err};
 use crate::config::GpuMetric;
 use crate::error::Result;
@@ -41,12 +43,12 @@ impl AmdGpu {
         Ok(g)
     }
 
-    fn temp_input(&self) -> Result<PathBuf> {
+    /// Channel 1 value file of the card's hwmon directory.
+    fn hwmon_file(&self, channel: Channel, what: &str) -> Result<PathBuf> {
         numbered(&self.device.join("hwmon"), "hwmon", "")
             .into_iter()
-            .map(|(_, d)| d.join("temp1_input"))
-            .find(|p| p.exists())
-            .ok_or_else(|| source_err(format!("{}: no hwmon temp1_input", self.device.display())))
+            .find_map(|(_, d)| channel_file(&d, channel, 1))
+            .ok_or_else(|| source_err(format!("{}: no hwmon {what}", self.device.display())))
     }
 }
 
@@ -60,7 +62,9 @@ impl Sampler for AmdGpu {
                 read_f64(&d.join("mem_info_vram_total"))?,
                 "amdgpu vram",
             )?,
-            GpuMetric::Temp => read_f64(&self.temp_input()?)? / 1000.0,
+            GpuMetric::Temp => read_f64(&self.hwmon_file(Channel::Temp, "temp1_input")?)? / 1e3,
+            GpuMetric::Power => read_f64(&self.hwmon_file(Channel::Power, "power1_input/average")?)? / 1e6,
+            GpuMetric::Fan => read_f64(&self.hwmon_file(Channel::Fan, "fan1_input")?)?,
         }))
     }
 }
@@ -89,6 +93,7 @@ mod tests {
         let hw = dev.join("hwmon/hwmon7");
         fs::create_dir_all(&hw).unwrap();
         fs::write(hw.join("temp1_input"), format!("{milli}\n")).unwrap();
+        fs::write(hw.join("power1_average"), "15250000\n").unwrap();
     }
 
     fn fake_sys(name: &str) -> PathBuf {
@@ -120,6 +125,10 @@ mod tests {
         assert_eq!(s(0, GpuMetric::Temp), Some(45.0));
         assert_eq!(s(1, GpuMetric::Load), Some(90.0));
         assert_eq!(s(1, GpuMetric::Temp), Some(70.0));
+        assert_eq!(s(0, GpuMetric::Power), Some(15.25));
+        assert!(AmdGpu::new(&root, 0, GpuMetric::Fan).is_err(), "no fan1_input");
+        fs::write(root.join("devices/card0/hwmon/hwmon7/fan1_input"), "1800\n").unwrap();
+        assert_eq!(s(0, GpuMetric::Fan), Some(1800.0));
         assert!(AmdGpu::new(&root, 2, GpuMetric::Load).is_err());
         fs::remove_dir_all(&root).unwrap();
     }

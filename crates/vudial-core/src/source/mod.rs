@@ -4,27 +4,40 @@
 //!
 //! | Source | Unit |
 //! |---|---|
-//! | cpu, ram, disk | % used |
+//! | cpu, ram, swap, disk | % used |
+//! | pressure | % of time stalled |
+//! | diskio read/write | bytes/s |
+//! | diskio busy | % of time busy |
 //! | net | bytes/s |
 //! | temp | °C |
+//! | fan | RPM |
+//! | power | W |
+//! | voltage | V |
+//! | current | A |
 //! | gpu load, gpu memory | % |
 //! | gpu temp | °C |
+//! | gpu power | W |
+//! | gpu fan | RPM (amd), % of max (nvidia) |
 //! | file | as written |
 
 mod amd;
+pub mod diskio;
 mod file;
 pub mod hwmon;
 mod net;
 mod nvidia;
+mod pressure;
 mod system;
 
 use std::fmt::Display;
 use std::path::Path;
 
-use crate::config::{GpuMetric, GpuVendor, Range, Source};
+use crate::config::{DiskIoMetric, GpuMetric, GpuVendor, Range, Source};
+use hwmon::Channel;
 use crate::error::{Error, Result};
 
 pub const SYS_ROOT: &str = "/sys";
+pub const PROC_ROOT: &str = "/proc";
 
 pub trait Sampler: Send {
     /// Current value, or `None` while no value is available yet (rate
@@ -35,12 +48,24 @@ pub trait Sampler: Send {
 /// Build the sampler for `source`. Fails if the source does not exist.
 pub fn open(source: &Source) -> Result<Box<dyn Sampler>> {
     let sys = Path::new(SYS_ROOT);
+    let hw = |channel, sensor: &str| -> Result<Box<dyn Sampler>> {
+        Ok(Box::new(hwmon::Hwmon::new(sys, channel, sensor)?))
+    };
     Ok(match source {
         Source::Cpu {} => Box::new(system::Cpu::new()?),
         Source::Ram {} => Box::new(system::Ram::new()?),
+        Source::Swap {} => Box::new(system::Swap::new()?),
+        Source::Pressure { resource, scope, window } => {
+            Box::new(pressure::Pressure::new(Path::new(PROC_ROOT), *resource, *scope, *window)?)
+        }
         Source::Disk { mount } => Box::new(system::Disk::new(mount)?),
+        Source::Diskio { device, metric } => Box::new(diskio::DiskIo::new(sys, device, *metric)?),
         Source::Net { iface, direction } => Box::new(net::Net::new(sys, iface, *direction)?),
-        Source::Temp { sensor } => Box::new(hwmon::Temp::new(sys, sensor)?),
+        Source::Temp { sensor } => hw(Channel::Temp, sensor)?,
+        Source::Fan { sensor } => hw(Channel::Fan, sensor)?,
+        Source::Power { sensor } => hw(Channel::Power, sensor)?,
+        Source::Voltage { sensor } => hw(Channel::Voltage, sensor)?,
+        Source::Current { sensor } => hw(Channel::Current, sensor)?,
         Source::Gpu { vendor: GpuVendor::Amd, index, metric } => {
             Box::new(amd::AmdGpu::new(sys, *index, *metric)?)
         }
@@ -55,22 +80,31 @@ pub fn open(source: &Source) -> Result<Box<dyn Sampler>> {
 /// for `file` (the file defines it).
 pub fn unit(source: &Source) -> &'static str {
     match source {
-        Source::Cpu {} | Source::Ram {} | Source::Disk { .. } => "%",
+        Source::Cpu {} | Source::Ram {} | Source::Swap {} | Source::Disk { .. } => "%",
+        Source::Pressure { .. } | Source::Diskio { metric: DiskIoMetric::Busy, .. } => "%",
         Source::Gpu { metric: GpuMetric::Load | GpuMetric::Memory, .. } => "%",
+        Source::Gpu { vendor: GpuVendor::Nvidia, metric: GpuMetric::Fan, .. } => "%",
         Source::Temp { .. } | Source::Gpu { metric: GpuMetric::Temp, .. } => "°C",
-        Source::Net { .. } => "B/s",
+        Source::Fan { .. } | Source::Gpu { vendor: GpuVendor::Amd, metric: GpuMetric::Fan, .. } => "RPM",
+        Source::Power { .. } | Source::Gpu { metric: GpuMetric::Power, .. } => "W",
+        Source::Voltage { .. } => "V",
+        Source::Current { .. } => "A",
+        Source::Net { .. } | Source::Diskio { .. } => "B/s",
         Source::File { .. } => "",
     }
 }
 
 /// A starting point for `range`, chosen by judgement, not measured: the
-/// full scale for percentages, 20–90 °C for temperatures, 1 Gbit/s
-/// (125 MB/s) for network. `None` for `file`.
+/// full scale for percentages, 20–90 °C for temperatures, 0–2000 RPM for
+/// fans, 0–300 W for power, 1 Gbit/s (125 MB/s) for byte rates. `None`
+/// for voltage, current and `file`, which have no common scale.
 pub fn example_range(source: &Source) -> Option<Range> {
     let r = |min, max| Some(Range { min, max });
     match unit(source) {
         "%" => r(0.0, 100.0),
         "°C" => r(20.0, 90.0),
+        "RPM" => r(0.0, 2000.0),
+        "W" => r(0.0, 300.0),
         "B/s" => r(0.0, 125_000_000.0),
         _ => None,
     }
@@ -134,6 +168,17 @@ mod tests {
         assert_eq!(example_range(&net).unwrap().max, 125_000_000.0);
         assert_eq!(example_range(&Source::Temp { sensor: "x".into() }).unwrap().min, 20.0);
         assert!(example_range(&Source::File { path: "/x".into() }).is_none());
+        let nv = |metric| Source::Gpu { vendor: GpuVendor::Nvidia, index: 0, metric };
+        assert_eq!(unit(&gpu(GpuMetric::Fan)), "RPM");
+        assert_eq!(unit(&nv(GpuMetric::Fan)), "%");
+        assert_eq!(unit(&nv(GpuMetric::Power)), "W");
+        assert_eq!(unit(&Source::Swap {}), "%");
+        let dio = |metric| Source::Diskio { device: "sda".into(), metric };
+        assert_eq!(unit(&dio(DiskIoMetric::Read)), "B/s");
+        assert_eq!(unit(&dio(DiskIoMetric::Busy)), "%");
+        assert_eq!(unit(&Source::Voltage { sensor: "x".into() }), "V");
+        assert!(example_range(&Source::Current { sensor: "x".into() }).is_none());
+        assert_eq!(example_range(&Source::Fan { sensor: "x".into() }).unwrap().max, 2000.0);
     }
 
     fn r(min: f64, max: f64) -> Range {

@@ -1,4 +1,8 @@
 //! NVIDIA GPU metrics via NVML (`libnvidia-ml.so`, loaded at runtime).
+//!
+//! `power_usage` is in mW (reported in W); `fan_speed(0)` is the intended
+//! speed of fan 0 in % of its maximum. Source:
+//! https://docs.rs/nvml-wrapper/latest/nvml_wrapper/device/struct.Device.html
 
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
@@ -35,6 +39,8 @@ impl Sampler for NvidiaGpu {
                 ratio_percent(m.used as f64, m.total as f64, "nvidia memory")?
             }
             GpuMetric::Temp => d.temperature(TemperatureSensor::Gpu).map_err(err)? as f64,
+            GpuMetric::Power => d.power_usage().map_err(err)? as f64 / 1e3,
+            GpuMetric::Fan => d.fan_speed(0).map_err(err)? as f64,
         }))
     }
 }

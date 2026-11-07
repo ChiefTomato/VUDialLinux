@@ -32,7 +32,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Mode::List => LIST_KEYS.to_string(),
         Mode::Confirm { .. } => "y confirm · n cancel".to_string(),
         Mode::EditDial { form, .. } | Mode::EditDaemon { form } => {
-            format!("{}\n{FORM_KEYS}", form.current().help)
+            format!("{}\n{FORM_KEYS}", form.help())
         }
     };
     let mut lines: Vec<Line> = Vec::new();

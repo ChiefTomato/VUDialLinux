@@ -1,4 +1,4 @@
-//! CPU, RAM and disk usage via sysinfo.
+//! CPU, RAM, swap and disk usage via sysinfo.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -62,6 +62,34 @@ impl Sampler for Ram {
         self.sys.refresh_memory_specifics(ram_kind());
         let p = ratio_percent(self.sys.used_memory() as f64, self.sys.total_memory() as f64, "ram")?;
         Ok(Some(p))
+    }
+}
+
+/// Swap used in %. `None` while no swap is configured (total 0).
+pub struct Swap {
+    sys: System,
+}
+
+fn swap_kind() -> MemoryRefreshKind {
+    MemoryRefreshKind::nothing().with_swap()
+}
+
+impl Swap {
+    pub fn new() -> Result<Self> {
+        let sys = System::new_with_specifics(RefreshKind::nothing().with_memory(swap_kind()))
+            .map_err(|e| source_err(format!("swap: {e}")))?;
+        Ok(Swap { sys })
+    }
+}
+
+impl Sampler for Swap {
+    fn sample(&mut self) -> Result<Option<f64>> {
+        self.sys.refresh_memory_specifics(swap_kind());
+        let total = self.sys.total_swap();
+        if total == 0 {
+            return Ok(None);
+        }
+        Ok(Some(ratio_percent(self.sys.used_swap() as f64, total as f64, "swap")?))
     }
 }
 

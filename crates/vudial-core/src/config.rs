@@ -103,10 +103,26 @@ impl DialConfig {
 pub enum Source {
     Cpu {},
     Ram {},
+    Swap {},
+    /// Pressure stall information, %.
+    Pressure {
+        resource: PressureResource,
+        #[serde(default)]
+        scope: PressureScope,
+        /// Averaging window in seconds: 10, 60 or 300.
+        #[serde(default = "default_pressure_window")]
+        window: u32,
+    },
     Disk { mount: PathBuf },
+    /// Block device throughput (bytes/s) or busy time (%).
+    Diskio { device: String, metric: DiskIoMetric },
     /// Bytes per second; scaled by `range`.
     Net { iface: String, direction: NetDirection },
     Temp { sensor: String },
+    Fan { sensor: String },
+    Power { sensor: String },
+    Voltage { sensor: String },
+    Current { sensor: String },
     Gpu {
         vendor: GpuVendor,
         #[serde(default)]
@@ -123,6 +139,37 @@ pub enum NetDirection {
     Tx,
 }
 
+pub const PRESSURE_WINDOWS: [u32; 3] = [10, 60, 300];
+
+fn default_pressure_window() -> u32 {
+    PRESSURE_WINDOWS[0]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PressureResource {
+    Cpu,
+    Memory,
+    Io,
+}
+
+/// `some`: at least one task stalled; `full`: all non-idle tasks stalled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PressureScope {
+    #[default]
+    Some,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskIoMetric {
+    Read,
+    Write,
+    Busy,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GpuVendor {
@@ -136,6 +183,8 @@ pub enum GpuMetric {
     Load,
     Memory,
     Temp,
+    Power,
+    Fan,
 }
 
 /// Source values mapped to 0 % and 100 %.
@@ -253,7 +302,26 @@ impl DialConfig {
         }
         let absolute = |p: &Path| p.is_absolute();
         match &self.source {
-            Source::Cpu {} | Source::Ram {} | Source::Gpu { .. } => {}
+            Source::Cpu {} | Source::Ram {} | Source::Swap {} | Source::Gpu { .. } => {}
+            Source::Pressure { window, .. } if !PRESSURE_WINDOWS.contains(window) => {
+                return Err(("source.window", "must be 10, 60 or 300"));
+            }
+            // System-wide CPU "full" is undefined; the kernel reports 0.
+            Source::Pressure { resource: PressureResource::Cpu, scope: PressureScope::Full, .. } => {
+                return Err(("source.scope", "full is undefined for cpu"));
+            }
+            Source::Pressure { .. } => {}
+            Source::Diskio { device, .. } if device.is_empty() => {
+                return Err(("source.device", "must not be empty"));
+            }
+            Source::Fan { sensor }
+            | Source::Power { sensor }
+            | Source::Voltage { sensor }
+            | Source::Current { sensor }
+                if sensor.is_empty() =>
+            {
+                return Err(("source.sensor", "must not be empty"));
+            }
             Source::Disk { mount } if !absolute(mount) => {
                 return Err(("source.mount", "must be an absolute path"));
             }
@@ -266,7 +334,15 @@ impl DialConfig {
             Source::Temp { sensor } if sensor.is_empty() => {
                 return Err(("source.sensor", "must not be empty"));
             }
-            Source::Disk { .. } | Source::File { .. } | Source::Net { .. } | Source::Temp { .. } => {}
+            Source::Disk { .. }
+            | Source::Diskio { .. }
+            | Source::File { .. }
+            | Source::Net { .. }
+            | Source::Temp { .. }
+            | Source::Fan { .. }
+            | Source::Power { .. }
+            | Source::Voltage { .. }
+            | Source::Current { .. } => {}
         }
         if !self.range.min.is_finite() || !self.range.max.is_finite() {
             return Err(("range", "min and max must be finite"));
@@ -384,6 +460,34 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
     }
 
     #[test]
+    fn parses_added_sources() {
+        let p = |body: &str| Config::parse(&one_dial(body)).unwrap().dials[UID].source.clone();
+        assert_eq!(p("source = { kind = \"swap\" }"), Source::Swap {});
+        assert_eq!(
+            p("source = { kind = \"pressure\", resource = \"memory\" }"),
+            Source::Pressure { resource: PressureResource::Memory, scope: PressureScope::Some, window: 10 }
+        );
+        assert_eq!(
+            p("source = { kind = \"pressure\", resource = \"io\", scope = \"full\", window = 300 }"),
+            Source::Pressure { resource: PressureResource::Io, scope: PressureScope::Full, window: 300 }
+        );
+        assert_eq!(
+            p("source = { kind = \"diskio\", device = \"nvme0n1\", metric = \"write\" }"),
+            Source::Diskio { device: "nvme0n1".into(), metric: DiskIoMetric::Write }
+        );
+        assert_eq!(p("source = { kind = \"fan\", sensor = \"nct6798 fan2\" }"), Source::Fan { sensor: "nct6798 fan2".into() });
+        assert_eq!(p("source = { kind = \"power\", sensor = \"amdgpu PPT\" }"), Source::Power { sensor: "amdgpu PPT".into() });
+        assert_eq!(p("source = { kind = \"voltage\", sensor = \"x in0\" }"), Source::Voltage { sensor: "x in0".into() });
+        assert_eq!(p("source = { kind = \"current\", sensor = \"x curr1\" }"), Source::Current { sensor: "x curr1".into() });
+        assert_eq!(
+            p("source = { kind = \"gpu\", vendor = \"nvidia\", metric = \"power\" }"),
+            Source::Gpu { vendor: GpuVendor::Nvidia, index: 0, metric: GpuMetric::Power }
+        );
+        assert!(Config::parse(&one_dial("source = { kind = \"pressure\", resource = \"gpu\" }")).is_err());
+        assert!(Config::parse(&one_dial("source = { kind = \"diskio\", device = \"sda\", metric = \"iops\" }")).is_err());
+    }
+
+    #[test]
     fn round_trip() {
         let c = Config::parse(FULL).unwrap();
         let s = c.to_toml().unwrap();
@@ -438,6 +542,11 @@ source = { kind = "temp", sensor = "k10temp Tctl" }
             ("source = { kind = \"file\", path = \"value.txt\" }", "source.path"),
             ("source = { kind = \"net\", iface = \"\", direction = \"tx\" }", "source.iface"),
             ("source = { kind = \"temp\", sensor = \"\" }", "source.sensor"),
+            ("source = { kind = \"fan\", sensor = \"\" }", "source.sensor"),
+            ("source = { kind = \"current\", sensor = \"\" }", "source.sensor"),
+            ("source = { kind = \"diskio\", device = \"\", metric = \"busy\" }", "source.device"),
+            ("source = { kind = \"pressure\", resource = \"io\", window = 30 }", "source.window"),
+            ("source = { kind = \"pressure\", resource = \"cpu\", scope = \"full\" }", "source.scope"),
             ("source = { kind = \"cpu\" }\nrange = { min = 50, max = 50 }", "range"),
             ("source = { kind = \"cpu\" }\nrange = { min = 0, max = inf }", "range"),
             ("source = { kind = \"cpu\" }\nrange = { min = nan, max = 1 }", "range"),

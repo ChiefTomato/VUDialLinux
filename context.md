@@ -16,6 +16,8 @@ The problem with that codebase it is that it expose a http server with an API to
 - Remote control or an API for third-party applications.
 - Non-Linux platforms.
 - Shell-command data sources. Excluded to avoid arbitrary command execution from config.
+- D-Bus sources (PipeWire volume, MPRIS media) and network-client sources (Home Assistant, Prometheus, MQTT, ping). Excluded (decided 2026-11-07, step 15): they need an outbound IPC/network socket. Feed such values through the `file` source from an external tool instead.
+- CPU package power via RAPL powercap: `energy_uj` is root-only (`-r-------- root`, observed on this machine 2026-11-07); vudiald runs as the user.
 
 ## Hardware and protocol reference
 
@@ -59,7 +61,7 @@ Derived from the VU-Server source. The reference repo has no license detected by
 | Daemon status | Status file | Daemon writes read-only status (dials, UIDs, values, errors) to `$XDG_RUNTIME_DIR/vudial/status`; TUI reads it. |
 | Config format | TOML | `$XDG_CONFIG_HOME/vudial/config.toml`. Written atomically (temp file + rename). |
 | Dial identity | Hardware UID | Config keyed by UID; bus index resolved at runtime. |
-| Data sources | System metrics, GPU metrics, file/FIFO | CPU, RAM, disk, network, hwmon temperatures; NVIDIA/AMD GPU; numeric value from a file or FIFO. |
+| Data sources | System metrics, GPU metrics, file/FIFO | CPU, RAM, swap, pressure stall, disk space, disk I/O, network, hwmon temperature/fan/power/voltage/current; NVIDIA/AMD GPU; numeric value from a file or FIFO. |
 | Visuals | E-ink image, generated face, RGBW backlight, threshold colors | Generated face: label, unit, scale rendered to 200x144 1-bit. |
 | Update rate | Per-dial interval, clamped | `min_interval_ms` default 250 (measured 2026-11-06, see test log); skip write when value unchanged. |
 | HW features v1 | Calibration, easing, hot-plug | Reconnect and rescan on hub disconnect. |
@@ -113,9 +115,9 @@ Defined in `crates/vudial-core/src/{config.rs,status.rs}`; atomic write and path
 
 - Config `$XDG_CONFIG_HOME/vudial/config.toml` (fallback `$HOME/.config`). Unknown keys are errors. Validated on load and before save.
   - `[daemon]`: `port` (`"auto"` or absolute path), `min_interval_ms` (default 250, measured with 6 dials on 2026-11-06; only `> 0` enforced).
-  - `[dials."<UID>"]` (UID = uppercase hex): `name`, `interval_ms` (default 1000, >= `min_interval_ms`), `source` (required, tagged by `kind`: `cpu`, `ram`, `disk{mount}`, `net{iface, direction=rx|tx}` (bytes/s, scaled by `range`), `temp{sensor}`, `gpu{vendor=nvidia|amd, index, metric=load|memory|temp}`, `file{path}`), `range{min,max}` (default 0–100, min < max), `backlight{r,g,b,w}`, `thresholds[{above, color}]` (strictly ascending), optional `face` (`generated{label,unit}` or `image{path}`), `easing{dial_step,dial_period,backlight_step,backlight_period}`, `calibration{max,half}` (config file only, not in the TUI).
+  - `[dials."<UID>"]` (UID = uppercase hex): `name`, `interval_ms` (default 1000, >= `min_interval_ms`), `source` (required, tagged by `kind`: `cpu`, `ram`, `swap`, `pressure{resource=cpu|memory|io, scope=some|full (default some; full rejected for cpu), window=10|60|300 (default 10)}`, `disk{mount}`, `diskio{device, metric=read|write|busy}`, `net{iface, direction=rx|tx}` (bytes/s, scaled by `range`), `temp{sensor}`, `fan{sensor}`, `power{sensor}`, `voltage{sensor}`, `current{sensor}`, `gpu{vendor=nvidia|amd, index, metric=load|memory|temp|power|fan}`, `file{path}`), `range{min,max}` (default 0–100, min < max), `backlight{r,g,b,w}`, `thresholds[{above, color}]` (strictly ascending), optional `face` (`generated{label,unit}` or `image{path}`), `easing{dial_step,dial_period,backlight_step,backlight_period}`, `calibration{max,half}` (config file only, not in the TUI).
   - Paths in `source` and `face` must be absolute; existence is not checked at load.
-  - serde ignores extra keys on internally tagged unit variants, so `cpu`/`ram` are empty struct variants (`Source::Cpu {}`).
+  - serde ignores extra keys on internally tagged unit variants, so `cpu`/`ram`/`swap` are empty struct variants (`Source::Cpu {}`).
 - Status `$XDG_RUNTIME_DIR/vudial/status` (no fallback). Unknown keys ignored. `updated` (unix s), `[hub] path, connected`, `[[dials]] index, uid, name, percent, error`.
 - Atomic write: `.<name>.tmp` in the same dir (mode 0600), fsync, rename, fsync dir. Missing dirs created with mode 0700.
 
@@ -127,11 +129,14 @@ Implemented in `crates/vudial-core/src/source/`. `source::open(&Source)` returns
 |---|---|---|
 | cpu | % total usage | sysinfo; needs >= `MINIMUM_CPU_UPDATE_INTERVAL` (200 ms on Linux, sysinfo source) between refreshes, else `None` |
 | ram | % used | sysinfo |
+| swap | % used | sysinfo; `None` while total swap is 0 |
+| pressure | % of time stalled | `/proc/pressure/{cpu,memory,io}`, line `some`/`full`, field `avg10`/`avg60`/`avg300` (https://docs.kernel.org/accounting/psi.html). System-wide CPU `full` is undefined (reads 0), rejected by validation. |
 | disk | % used = (total − available) / total | sysinfo `Disks`, matched by mount point; mount list re-read each sample |
+| diskio | bytes/s (read, write) / % busy | `/sys/block/<dev>/stat` delta: field 3 read sectors, 7 write sectors (× 512 bytes), 10 io_ticks ms → busy % clamped to 100 (https://docs.kernel.org/block/stat.html). `None` on first sample and after a counter reset. TUI suggestions leave out loop/ram/zram devices. |
 | net | bytes/s | `/sys/class/net/<iface>/statistics/{rx,tx}_bytes` delta; `None` on first sample and after a counter reset |
-| temp | °C | `/sys/class/hwmon/hwmon*/tempN_input` (millidegree Celsius, https://raw.githubusercontent.com/torvalds/linux/master/Documentation/ABI/testing/sysfs-class-hwmon). Sensor id `"<name> <label>"`, label = `tempN_label` or `tempN`; duplicate chip names become `name#2`, ... in hwmon number order. Re-resolved once on read failure. |
-| gpu amd | load % / VRAM % / °C | `/sys/class/drm/cardN/device` with driver `amdgpu`; `gpu_busy_percent` (https://docs.kernel.org/gpu/amdgpu/thermal.html), `mem_info_vram_{used,total}` bytes (https://docs.kernel.org/gpu/amdgpu/driver-misc.html), `hwmon/hwmon*/temp1_input` millidegrees. `index` = Nth amdgpu card. |
-| gpu nvidia | load % / memory % / °C | NVML (`utilization_rates().gpu`, `memory_info()`, `temperature(Gpu)`); `index` = NVML device index |
+| temp, fan, power, voltage, current | °C, RPM, W, V, A | `/sys/class/hwmon/hwmon*/` `tempN_input` (m°C), `fanN_input` (RPM), `powerN_input` else `powerN_average` (µW), `inN_input` (mV), `currN_input` (mA) (https://raw.githubusercontent.com/torvalds/linux/master/Documentation/ABI/testing/sysfs-class-hwmon). Sensor id `"<name> <label>"`, label = `<prefix>N_label` or `<prefix>N`; duplicate chip names become `name#2`, ... in hwmon number order. Re-resolved once on read failure. |
+| gpu amd | load % / VRAM % / °C / W / RPM | `/sys/class/drm/cardN/device` with driver `amdgpu`; `gpu_busy_percent`, card hwmon `temp1_input` m°C, `power1_input` else `power1_average` µW (on APUs includes the CPU), `fan1_input` RPM (https://docs.kernel.org/gpu/amdgpu/thermal.html); `mem_info_vram_{used,total}` bytes (https://docs.kernel.org/gpu/amdgpu/driver-misc.html). `index` = Nth amdgpu card. |
+| gpu nvidia | load % / memory % / °C / W / fan % | NVML (`utilization_rates().gpu`, `memory_info()`, `temperature(Gpu)`, `power_usage()` mW → W, `fan_speed(0)` % of max, https://docs.rs/nvml-wrapper/latest/nvml_wrapper/device/struct.Device.html); `index` = NVML device index. GPU clock not offered: NVML clock unit not verified. |
 | file | number on the first line | regular file read each sample (max 4096 bytes); FIFO opened `O_NONBLOCK`, last complete line wins and is kept; other file types rejected |
 
 Open: hwmon numbering stability across boots is not documented (kernel hwmon docs make no statement); the `name#N` suffix for duplicate chips depends on it.
@@ -168,7 +173,8 @@ Implemented in `crates/vudial-tui/src/{main.rs,app.rs,form.rs,ui.rs}`. Usage: `v
 - List: hub line (path, connected; "stale" when the status is older than 15 s), one row per online dial from the status plus configured dials that are offline: bus index, UID, name, source, needle %, raw value with unit, status/error. Status re-read every 1 s.
 - Keys: Enter edit dial (unconfigured dials start as `cpu`), `x` remove dial config (confirm), `s` daemon settings, `p` provision (confirm, writes the request file, footer follows `[provision]` by id), `r` reload config, `q` quit.
 - Editor: fields per dial, source-specific and face-specific fields shown only when relevant; Left/Right cycles choices and suggestions (interfaces from `/sys/class/net`, hwmon sensors, face units). Compound text: colour `r,g,b` (3 values, 0–255; the config's `w` is saved as 0, since W has no visible effect); thresholds `above=r,g,b; ...`; easing `a,b,c,d`. Calibration is not in the editor (decided 2026-11-07: persistent, no read-back, untested); a hand-set value in the config is kept on save.
-- Source preview: the editor samples the selected source itself (`vudial_core::source`) every 1 s and shows `Source: <value> <unit> → <percent> % with range a–b · unit <u>, example range a–b`. Units from `source::unit`; example ranges from `source::example_range` (judgement: 0–100 %, 20–90 °C, 0–125M B/s).
+- Source preview: the editor samples the selected source itself (`vudial_core::source`) every 1 s and shows `Source: <value> <unit> → <percent> % with range a–b · unit <u>, example range a–b`. Units from `source::unit`; example ranges from `source::example_range` (judgement: 0–100 %, 20–90 °C, 0–2000 RPM, 0–300 W, 0–125M B/s; none for V, A, file).
+- Source help: with the cursor on the Source field, the footer shows a description of the selected source (what is measured, unit, kernel interface); `form::SOURCES`. Each hwmon kind has its own sensor field so Left/Right cycles that kind's sensors; block devices are suggested for `diskio`.
 - Save: re-reads the config from disk, applies the change, validates, writes atomically; on error the editor stays open with the message.
 - Status `[[dials]] value` (optional): raw source value written by vudiald.
 
@@ -221,6 +227,7 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 - 2026-11-07, test B backlight levels (`cargo run -p vudial-hw --example backlight_levels -- 1`, dial 1, needle at 10 % per step as marker): red, green, blue each at 20/40/60/80/120/160/255: 21/21 OK; light visible at every level incl. 20 for all three colours (operator). Contradicts the C4/C5 observation (single channel at 60 not seen on any dial); cause unknown.
 - 2026-11-07, test C e-ink settle sweep, repeat with visible colours (`eink_settle_sweep -- 5`, delays 0/0.1/0.2/0.3/0.4/0.5 s → yellow/cyan/magenta/white/orange/purple, sparse then dense): 12/12 uploads OK, 24/24 set replies OK, no timeouts. Operator: needle and colour first appeared at trial 4 (sparse, 0.3 s); trials 1–3 (0–0.2 s) not executed although acknowledged; cyan (0.1 s) and orange (0.4 s, 255,128,0) never seen. Dense half per trial not recorded (too many simultaneous observations). `DEFAULT_EINK_SETTLE` (1 s) unchanged. Dial 5 face restored by vudiald.
 - 2026-11-07, test 3 e-ink settle, dense image, needle only (`cargo run -p vudial-hw --example eink_settle_needle -- 5`, black image with N white bars, delays 0/0.2/0.25/0.3/0.35/0.5 s, no backlight): 6/6 uploads (1.1 s) and needle replies OK. Operator: needle stayed at 0 % in trials 1–2 (0, 0.2 s), moved to 80 % in trials 3–6 (0.25–0.5 s). Bar updates not reported. Dense image settles between 0.2 and 0.25 s. Dial 5 face restored by vudiald, confirmed normal.
+- 2026-11-07, step 15 (`cargo run -p vudial-core --example sources`, read-only, no dials): all new sources opened and sampled 5x at 1 s: swap, pressure cpu some / memory some+full / io some+full, diskio nvme0n1 + nvme1n1 read/write/busy, hwmon power `amdgpu PPT`, voltage `amdgpu vddgfx`/`vddnb`, gpu amd power, gpu nvidia power (~45 W) and fan (0 %). Not present on this machine: hwmon fan and current channels, amdgpu `fan1_input` (APU; open fails as expected). `amdgpu PPT` reads 33000 µW raw (0.03 W), implausibly low for an APU package; cause unknown. diskio read 0 throughout (disks idle); non-zero rates not observed on hardware, only in unit tests.
 
 ## Open questions
 - Bus budget: vudiald logs a warning on config apply when the summed load `Σ 32 ms / interval` over the configured on-bus dials exceeds 100% (`daemon::bus_load`, added 2026-11-07); not enforced, status file unchanged. 32 ms = needle + backlight at ~16 ms each (judgement from the 2026-11-06 measurement). Cause of the occasional +100 ms pass (288 ms) unverified, likely the map read's 100 ms gap.
@@ -245,8 +252,7 @@ Dials that are not yet provisioned are registered only on an explicit operator r
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-15. Create configuration examples (show how easing works, show how threshold works etc.)
-16. Expand sources and make their descriptions better.
-17. The color threshold functionality needs to be work as gradient between fixed color thresholds. value = 0 green, value > 20, value < 80 white This should result in gradient between values 0 and 20. Color should stay fixed white above 20 and below 80. Need some way of mixing and matching multiple of these configs on same dial, so it could be combined with value = 100 red. Then outliers in this example would color the dial.
-18. Make it possible to swap config between dials (usefull when dials are on fixed positions in a computer build)
+16. The color threshold functionality needs to be work as gradient between the fixed color and thresholds / steps. Need some way of mixing and matching multiple of these configs on same dial. Interview me to explore how this should work, then how we can design the UI to support.
+17. Make it possible to swap config between dials (usefull when dials are on fixed positions in a computer build)
+18. Create configuration examples (show how easing works, show how threshold works etc.)
 19. Make Code review with effort set to high.

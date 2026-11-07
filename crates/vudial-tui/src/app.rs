@@ -684,8 +684,8 @@ mod preview_tests {
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down); // source
-        for _ in 0..4 {
-            press(&mut app, KeyCode::Right); // cpu → ram → disk → net → temp
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Right); // cpu → ram → swap → pressure → disk → diskio → net → temp
         }
         press(&mut app, KeyCode::Down); // sensor
         typ(&mut app, "no such sensor");
