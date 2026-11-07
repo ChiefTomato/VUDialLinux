@@ -24,9 +24,10 @@ impl Net {
             NetDirection::Tx => "tx_bytes",
         };
         let path = sys.join("class/net").join(iface).join("statistics").join(file);
-        let mut n = Net { path, prev: None };
-        n.sample_at(Instant::now())?;
-        Ok(n)
+        // Check the counter is readable; the baseline is taken by the first
+        // sample, so the first rate covers a whole interval.
+        read_u64(&path)?;
+        Ok(Net { path, prev: None })
     }
 
     fn sample_at(&mut self, now: Instant) -> Result<Option<f64>> {
@@ -91,6 +92,16 @@ mod tests {
         assert_eq!(n.sample_at(t0 + Duration::from_secs(1)).unwrap(), None);
         set_rx(&root, 600);
         assert_eq!(n.sample_at(t0 + Duration::from_secs(2)).unwrap(), Some(500.0));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn first_sample_after_open_is_none() {
+        let root = fake_sys("net-open", 10);
+        let mut n = Net::new(&root, "eth0", NetDirection::Rx).unwrap();
+        set_rx(&root, 1_000_000);
+        assert_eq!(n.sample().unwrap(), None, "no rate without a baseline");
+        assert!(n.prev.is_some());
         fs::remove_dir_all(&root).unwrap();
     }
 

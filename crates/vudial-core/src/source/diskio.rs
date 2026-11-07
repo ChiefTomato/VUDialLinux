@@ -40,8 +40,10 @@ impl DiskIo {
         if device.is_empty() || device.contains('/') || device == "." || device == ".." {
             return Err(source_err(format!("invalid block device name {device:?}")));
         }
-        let mut d = DiskIo { path: sys.join("block").join(device).join("stat"), metric, prev: None };
-        d.sample_at(Instant::now())?;
+        let d = DiskIo { path: sys.join("block").join(device).join("stat"), metric, prev: None };
+        // Check the counter is readable; the baseline is taken by the first
+        // sample, so the first rate covers a whole interval.
+        d.counter()?;
         Ok(d)
     }
 
@@ -130,6 +132,16 @@ mod tests {
         assert_eq!(b.sample_at(t1).unwrap(), Some(25.0));
         set(&root, stat(4000, 1000, 5000));
         assert_eq!(b.sample_at(t1 + Duration::from_secs(1)).unwrap(), Some(100.0), "clamped");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn first_sample_after_open_is_none() {
+        let root = fake_sys("diskio-first");
+        let mut b = DiskIo::new(&root, "nvme0n1", DiskIoMetric::Busy).unwrap();
+        set(&root, stat(4000, 1000, 500));
+        assert_eq!(b.sample().unwrap(), None, "no rate without a baseline");
+        assert!(b.prev.is_some());
         fs::remove_dir_all(&root).unwrap();
     }
 

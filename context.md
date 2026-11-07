@@ -270,7 +270,7 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 
 | # | Where | Finding | Fix |
 |---|---|---|---|
-| R1 | `vudial-core/src/source/diskio.rs:44`, `net.rs` (same pattern) | `new()` stores a baseline sample and both callers sample again immediately, so the first value is a rate over microseconds (busy clamps to 100 %, read/write spikes or 0). Contradicts the help text "No value on the first sample". | `new()` checks the file is readable without storing the baseline; first `sample()` returns `None`. Same for `net`. Regression test: open + immediate sample → `None`. |
+| R1 | `vudial-core/src/source/diskio.rs:44`, `net.rs` (same pattern) | `new()` stores a baseline sample and both callers sample again immediately, so the first value is a rate over microseconds (busy clamps to 100 %, read/write spikes or 0). Contradicts the help text "No value on the first sample". | **Fixed 2026-11-07 (step 20).** `new()` checks the file is readable without storing the baseline; first `sample()` returns `None`. Same for `net`. Regression test: open + immediate sample → `None`. |
 | R2 | `vudial-tui/src/app.rs:529` | After a zone is applied the message says "Esc back to the dial, Enter there saves", but the cursor is still on the Zones row and Enter reopens the zone list: following the message loops. | On leaving the zone list move the cursor to the next visible field; message "Enter saves the dial". Test: add zone, Esc, Enter → saved. |
 | R3 | `vudial-tui/src/app.rs:389` | `swap_mark` is not cleared or revalidated when the marked dial's config is removed (`x`, `r`, external edit): the prompt can say "Swap" while a move happens, or report a swap that changed nothing. | Clear the mark on `x` and `r`; on the second `w`, check the marked UID still has a config (else clear and report). Tests for both paths. |
 | R4 | `vudial-core/src/source/system.rs:89` | Swap returns `None` while total swap is 0; after `swapoff` the dial keeps its last needle and colour and the status shows no error. | Return an error "no swap configured" so the status shows it; update the help text. Test with total 0. |
@@ -284,7 +284,6 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-20. Fix review finding R1 (diskio/net first sample).
 21. Fix review finding R2 (zone list Enter loop).
 22. Fix review finding R3 (stale swap mark).
 23. Fix review finding R4 (swap source silent after swapoff).
