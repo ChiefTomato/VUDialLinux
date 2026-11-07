@@ -342,8 +342,10 @@ impl App {
                 self.message = "edit cancelled".into();
                 Mode::List
             }
-            KeyCode::Enter => match form::to_dial(&form).and_then(|cfg| {
+            KeyCode::Enter => match form::to_dial(&form).and_then(|mut cfg| {
                 self.save_with(|c| {
+                    // Not editable in the TUI: keep a hand-set calibration.
+                    cfg.calibration = c.dials.get(&uid).and_then(|d| d.calibration);
                     c.dials.insert(uid.clone(), cfg);
                 })
             }) {

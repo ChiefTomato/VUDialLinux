@@ -7,12 +7,15 @@
 //!   the W channel has no visible effect on the dials (2026-11-05).
 //! - thresholds: `above=r,g,b; above=r,g,b` (empty = none)
 //! - easing: `dial_step,dial_period,backlight_step,backlight_period` (empty = unset)
-//! - calibration: `max,half` (empty = unset)
+//!
+//! Calibration is not editable here: it is persistent on the dial, cannot be
+//! read back, and is untested on hardware. [`to_dial`] leaves it unset; the
+//! caller keeps the value already in the config.
 
 use std::path::PathBuf;
 
 use vudial_core::config::{
-    Calibration, Color, DaemonConfig, DialConfig, Easing, Face, GpuMetric, GpuVendor,
+    Color, DaemonConfig, DialConfig, Easing, Face, GpuMetric, GpuVendor,
     NetDirection, Range, Source, Threshold,
 };
 
@@ -217,7 +220,6 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
     let easing = cfg.easing.map_or(String::new(), |e| {
         fmt_list(&[e.dial_step, e.dial_period, e.backlight_step, e.backlight_period])
     });
-    let calibration = cfg.calibration.map_or(String::new(), |c| fmt_list(&[c.max, c.half]));
 
     Form::new(vec![
         Field::text("name", "Name", cfg.name.clone(), "Display name, free text."),
@@ -246,7 +248,6 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
             .when("face", &["generated"]),
         Field::text("image", "Face image", image, "Absolute path of a PNG or JPEG.").when("face", &["image"]),
         Field::text("easing", "Easing", easing, "dial_step,dial_period,backlight_step,backlight_period; empty = dial default."),
-        Field::text("calibration", "Calibration", calibration, "max,half; empty = unset. Persistent on the dial; untested on hardware."),
     ])
 }
 
@@ -338,13 +339,6 @@ pub fn to_dial(form: &Form) -> Result<DialConfig, String> {
             Some(Easing { dial_step: v[0], dial_period: v[1], backlight_step: v[2], backlight_period: v[3] })
         }
     };
-    cfg.calibration = match g("calibration").trim() {
-        "" => None,
-        s => {
-            let v: Vec<u32> = parse_nums("Calibration", s, 2)?;
-            Some(Calibration { max: v[0], half: v[1] })
-        }
-    };
     Ok(cfg)
 }
 
@@ -413,7 +407,6 @@ mod tests {
         ];
         c.face = Some(Face::Generated { label: "CPU".into(), unit: "%".into() });
         c.easing = Some(Easing { dial_step: 2, dial_period: 50, backlight_step: 5, backlight_period: 100 });
-        c.calibration = Some(Calibration { max: 1000, half: 500 });
         round_trip(c.clone());
         c.face = Some(Face::Image { path: "/img.png".into() });
         round_trip(c);
@@ -449,7 +442,7 @@ mod tests {
         assert_eq!(f.current().key, "min", "source params hidden for cpu");
         f.cursor = 0;
         f.move_cursor(-1);
-        assert_eq!(f.current().key, "calibration");
+        assert_eq!(f.current().key, "easing");
     }
 
     #[test]
