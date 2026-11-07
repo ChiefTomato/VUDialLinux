@@ -109,6 +109,15 @@ fn split<V>(r: vudial_hw::Result<V>, timeouts: &mut u32) -> Result<std::result::
     }
 }
 
+/// Status text for a source error: `Error::Source` already reads
+/// "source: …"; other kinds get the prefix.
+fn source_error(e: &vudial_core::Error) -> String {
+    match e {
+        vudial_core::Error::Source(_) => e.to_string(),
+        other => format!("source: {other}"),
+    }
+}
+
 fn rgbw(c: Color) -> Rgbw {
     Rgbw::new(c.r, c.g, c.b, c.w)
 }
@@ -421,14 +430,14 @@ impl<T: Transport> Session<T> {
             }
             Ok(None) => return Ok(()),
             Err(e) => {
-                dial.error = format!("source: {e}");
+                dial.error = source_error(&e);
                 return Ok(());
             }
         };
         let percent = match source::percent(value, &dial.cfg.range) {
             Ok(p) => p,
             Err(e) => {
-                dial.error = format!("source: {e}");
+                dial.error = source_error(&e);
                 return Ok(());
             }
         };
@@ -737,7 +746,7 @@ fn open_sampler(dial: &mut Dial) -> bool {
             true
         }
         Err(e) => {
-            dial.error = format!("source: {e}");
+            dial.error = source_error(&e);
             false
         }
     }
@@ -930,7 +939,9 @@ mod tests {
         let now = Instant::now();
         let mut d = start(discovery(), config(&[(UID0, c)]), now);
         d.tick(now).unwrap();
-        assert!(d.status(0).dials[0].error.starts_with("source:"));
+        let error = &d.status(0).dials[0].error;
+        assert!(error.starts_with("source: /nonexistent/vudial"), "{error}");
+        assert!(!error.contains("source: source:"), "{error}");
         assert!(sent(&d).is_empty());
     }
 

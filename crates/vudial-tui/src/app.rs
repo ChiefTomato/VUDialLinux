@@ -222,7 +222,7 @@ impl App {
             *p = Preview { source: Some(src.clone()), ..Preview::default() };
             match source::open(&src) {
                 Ok(s) => p.sampler = Some(s),
-                Err(e) => p.error = e.to_string(),
+                Err(e) => p.error = source_text(e),
             }
             sample = true;
         }
@@ -233,7 +233,7 @@ impl App {
                     p.error.clear();
                 }
                 Ok(None) => {}
-                Err(e) => p.error = e.to_string(),
+                Err(e) => p.error = source_text(e),
             }
         }
     }
@@ -703,6 +703,15 @@ impl App {
     }
 }
 
+/// Source error text without the "source: " prefix: the preview line
+/// already starts with "Source:".
+fn source_text(e: vudial_core::Error) -> String {
+    match e {
+        vudial_core::Error::Source(why) => why,
+        other => other.to_string(),
+    }
+}
+
 fn interval_line(value: &str, min_ms: u64) -> String {
     let Ok(ms) = value.parse::<u64>() else { return "Interval: a whole number of ms".into() };
     if ms < min_ms {
@@ -1050,7 +1059,7 @@ mod preview_tests {
         press(&mut app, KeyCode::Down); // sensor
         typ(&mut app, "no such sensor");
         let line = app.preview_line().unwrap();
-        assert!(line.starts_with("Source: unavailable"), "{line}");
+        assert!(line.starts_with("Source: unavailable: temperature sensor"), "{line}");
         assert!(line.ends_with("unit °C, example range 20–90"), "{line}");
     }
 }

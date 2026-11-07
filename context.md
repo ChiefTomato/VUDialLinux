@@ -287,7 +287,7 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 | # | Where | Finding | Fix |
 |---|---|---|---|
 | R10 | `vudial-tui/src/app.rs:406, 642` | R3 incomplete: only the marked dial is checked on disk; whether the second dial has a config comes from the in-memory config, so prompt and message can say swap while a move happens (or the reverse). | **Fixed 2026-11-07 (step 30).** Second `w` loads the disk config once; prompt and result message use it. Test with the second dial's config removed / added on disk. |
-| R11 | `vudiald/src/daemon.rs:424, 431, 740`, `vudial-core/src/error.rs:46` | Source errors shown as "source: source: …" (daemon adds the prefix that `Error::Source` already writes). | Daemon uses `e.to_string()`. Test: single prefix. |
+| R11 | `vudiald/src/daemon.rs:424, 431, 740`, `vudial-core/src/error.rs:46` | Source errors shown as "source: source: …" (daemon adds the prefix that `Error::Source` already writes). | **Fixed 2026-11-07 (step 31).** Daemon uses `e.to_string()`. Test: single prefix. |
 | R12 | `vudial-core/src/source/hwmon.rs:136` | R9 regression: `sensors(sys, channel)` scans all 5 channels and filters (~5× sysfs reads on open and re-resolve). | `scan(sys, channels)`; `sensors` scans one channel, `all_sensors` all five in one pass. |
 | R13 | `vudial-tui/src/form.rs:477` | R8 incomplete: source kind names hand-written in several places; window options copy `PRESSURE_WINDOWS`. | `SOURCE_KINDS` in core (tested against serde); TUI kind list, `to_source`, `describe` use it; window options from `PRESSURE_WINDOWS`. |
 | R14 | `vudial-tui/src/app.rs:418` | A config parse error makes the swap check report "has no config any more". | **Fixed 2026-11-07 (step 30).** Report the load error. Test with a broken config file. |
@@ -301,7 +301,6 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-31. Fix review finding R11 (double "source:" prefix).
 32. Fix review finding R12 (per-channel hwmon scan).
 33. Fix review finding R13 (source kind names, pressure windows).
 35. Fix review finding R15 (bounded FIFO read).
