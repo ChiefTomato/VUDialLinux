@@ -6,7 +6,10 @@
 //!
 //! Usage: cargo run -p vudial-hw --example gap_test -- [ROUNDS [GAP_MS]]
 //!
-//! ROUNDS defaults to 10, GAP_MS to 0.
+//! ROUNDS defaults to 10, GAP_MS to 0. The gap is slept by this example
+//! before each request (not counted in the request time): the hub's own
+//! request gap is skipped for set commands (`hub::gap_free`), so
+//! `Hub::with_request_gap` would have no effect here.
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -61,7 +64,9 @@ impl Tally {
     }
 }
 
-fn timed<F: FnOnce() -> vudial_hw::Result<()>>(f: F) -> (vudial_hw::Result<()>, Duration) {
+/// Sleep `gap`, then run `f` and time it.
+fn timed<F: FnOnce() -> vudial_hw::Result<()>>(gap: Duration, f: F) -> (vudial_hw::Result<()>, Duration) {
+    std::thread::sleep(gap);
     let t = Instant::now();
     let r = f();
     (r, t.elapsed())
@@ -84,9 +89,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if dials.is_empty() {
         return Err("no dial online".into());
     }
-    let mut hub = Hub::new(hub.into_inner())
-        .with_request_gap(gap)
-        .with_timeout(TIMEOUT);
+    let mut hub = Hub::new(hub.into_inner()).with_timeout(TIMEOUT);
 
     let percent = |round: usize| if round.is_multiple_of(2) { 25 } else { 75 };
     let color = |round: usize| match round % 3 {
@@ -98,7 +101,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut t = Tally::default();
     for round in 0..rounds {
         for &i in &dials {
-            let (r, d) = timed(|| hub.set_percent(i, percent(round)));
+            let (r, d) = timed(gap, || hub.set_percent(i, percent(round)));
             t.record(format!("r{round}/d{i}"), r, d);
         }
     }
@@ -107,7 +110,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut t = Tally::default();
     for round in 0..rounds {
         for &i in &dials {
-            let (r, d) = timed(|| hub.set_backlight(i, color(round)));
+            let (r, d) = timed(gap, || hub.set_backlight(i, color(round)));
             t.record(format!("r{round}/d{i}"), r, d);
         }
     }
@@ -116,7 +119,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut t = Tally::default();
     for round in 0..rounds {
         let values: Vec<(u8, u8)> = dials.iter().map(|&i| (i, percent(round + 1))).collect();
-        let (r, d) = timed(|| hub.set_percent_multiple(&values));
+        let (r, d) = timed(gap, || hub.set_percent_multiple(&values));
         t.record(format!("r{round}"), r, d);
     }
     t.report("0x04 all dials");
@@ -124,15 +127,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut t = Tally::default();
     for round in 0..rounds {
         for &i in &dials {
-            let (r, d) = timed(|| hub.set_percent(i, percent(round)));
+            let (r, d) = timed(gap, || hub.set_percent(i, percent(round)));
             t.record(format!("r{round}/d{i}/val"), r, d);
-            let (r, d) = timed(|| hub.set_backlight(i, color(round)));
+            let (r, d) = timed(gap, || hub.set_backlight(i, color(round)));
             t.record(format!("r{round}/d{i}/bl"), r, d);
         }
     }
     t.report("0x03+0x13 per dial");
 
-    let mut hub = hub.with_request_gap(Duration::from_millis(100));
     for &i in &dials {
         hub.set_percent(i, 0)?;
         hub.set_backlight(i, Rgbw::OFF)?;
