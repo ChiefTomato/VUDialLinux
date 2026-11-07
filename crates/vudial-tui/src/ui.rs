@@ -161,17 +161,26 @@ fn draw_form(f: &mut Frame, area: Rect, title: &str, form: &Form) {
     f.render_widget(table, area);
 }
 
+/// Colour sample for a zone row; empty without 24-bit colour, where an RGB
+/// colour would be shown approximated or wrong.
+fn swatch(c: vudial_core::config::Color, truecolor: bool) -> Span<'static> {
+    if truecolor {
+        Span::styled("  ", Style::default().bg(TuiColor::Rgb(c.r, c.g, c.b)))
+    } else {
+        Span::raw("")
+    }
+}
+
 fn draw_zones(f: &mut Frame, area: Rect, uid: &str, form: &Form, z: &ZoneEdit) {
+    let tc = truecolor();
     let rows: Vec<Row> = form
         .zones
         .iter()
         .enumerate()
         .map(|(i, zone)| {
-            let c = zone.color;
-            let swatch = Span::styled("  ", Style::default().bg(TuiColor::Rgb(c.r, c.g, c.b)));
             Row::new(vec![
                 Line::from(format!("{}", i + 1)),
-                Line::from(swatch),
+                Line::from(swatch(zone.color, tc)),
                 Line::from(form::describe_zone(zone)),
             ])
         })
@@ -233,6 +242,14 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 mod tests {
     use super::*;
     use vudial_core::config::{Color, Range, Zone};
+
+    #[test]
+    fn swatch_only_with_truecolor() {
+        let c = Color { r: 255, g: 128, b: 0, w: 0 };
+        assert_eq!(swatch(c, true).style.bg, Some(TuiColor::Rgb(255, 128, 0)));
+        let plain = swatch(c, false);
+        assert_eq!((plain.style.bg, plain.content.as_ref()), (None, ""));
+    }
 
     #[test]
     fn strip_colours_cells_and_places_marker() {
