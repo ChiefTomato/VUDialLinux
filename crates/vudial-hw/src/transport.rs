@@ -22,6 +22,9 @@ pub trait Transport {
 /// Stale input is drained first. Lines that do not start with `<` are skipped,
 /// as are responses whose command code differs from the request's (the hub
 /// echoes it), so a late reply to another command is not taken for this one.
+/// A `<` line that cannot be decoded is skipped too (it may be a corrupted
+/// reply to another command); if no valid reply follows before `timeout`,
+/// its decode error is returned instead of [`Error::Timeout`].
 /// A status reply other than OK becomes [`Error::Status`].
 pub fn transact<T: Transport + ?Sized>(
     transport: &mut T,
@@ -33,16 +36,27 @@ pub fn transact<T: Transport + ?Sized>(
     transport.write_all(&line)?;
 
     let deadline = Instant::now() + timeout;
+    let mut undecodable: Option<Error> = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(Error::Timeout);
+            return Err(undecodable.unwrap_or(Error::Timeout));
         }
-        let line = transport.read_line(remaining)?;
+        let line = match transport.read_line(remaining) {
+            Ok(l) => l,
+            Err(Error::Timeout) => return Err(undecodable.unwrap_or(Error::Timeout)),
+            Err(e) => return Err(e),
+        };
         if line.trim_ascii().first() != Some(&RESPONSE_START) {
             continue;
         }
-        let frame = Frame::decode(&line)?;
+        let frame = match Frame::decode(&line) {
+            Ok(f) => f,
+            Err(e) => {
+                undecodable = Some(e);
+                continue;
+            }
+        };
         if frame.cmd != request.cmd {
             continue;
         }
@@ -155,6 +169,15 @@ mod tests {
         let mut m = MockTransport::new();
         m.reply_line(b"<0C0500\r\n");
         assert!(matches!(transact(&mut m, &rescan(), T), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn undecodable_line_is_skipped_when_valid_reply_follows() {
+        let mut m = MockTransport::new();
+        m.reply_line(b"<07ZZ\r\n"); // corrupted late reply
+        m.reply_status(Status::Ok);
+        let f = transact(&mut m, &rescan(), T).unwrap();
+        assert_eq!(f.cmd, 0x0C);
     }
 
     #[test]
