@@ -27,7 +27,7 @@ fn truecolor() -> bool {
 pub fn draw(f: &mut Frame, app: &App) {
     let editing_dial = matches!(app.mode, Mode::EditDial { .. });
     let strip = editing_dial && truecolor();
-    let footer_height = if editing_dial { 11 } else { 5 };
+    let footer_height = if editing_dial { 12 } else { 5 };
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(5),
@@ -61,7 +61,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     // Footer: source and colour lines, colour strip, then messages and help.
     let [top, strip_area, footer] = Layout::vertical([
-        Constraint::Length(if editing_dial { 2 } else { 0 }),
+        Constraint::Length(if editing_dial { 3 } else { 0 }),
         Constraint::Length(if strip { 2 } else { 0 }),
         Constraint::Min(1),
     ])
@@ -72,6 +72,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     if let Some(c) = app.color_line() {
         top_lines.push(Line::from(c).bold());
+    }
+    if let Some(l) = app.field_line() {
+        top_lines.push(Line::from(l).italic());
     }
     f.render_widget(Paragraph::new(top_lines), top);
     if strip && let Some(p) = app.color_preview() {

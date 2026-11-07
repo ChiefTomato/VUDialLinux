@@ -270,6 +270,35 @@ impl App {
         Some(format!("Colour now: {} ({why})", form::fmt_color(c)))
     }
 
+    /// Explanation of the current field's value in the dial editor, for
+    /// fields whose numbers need translating: interval, range, easing.
+    pub fn field_line(&self) -> Option<String> {
+        let Mode::EditDial { form, zones: None, .. } = &self.mode else { return None };
+        let value = form.current().value.trim();
+        match form.current().key {
+            "interval_ms" => Some(interval_line(value, self.config.daemon.min_interval_ms)),
+            "min" | "max" => Some(match form::to_range(form) {
+                Ok(r) if r.min < r.max => {
+                    let mut s = format!(
+                        "Range: {} → needle 0 %, {} → 100 %; values outside are clamped",
+                        format_value(r.min),
+                        format_value(r.max)
+                    );
+                    if let Some(v) = self.preview.value
+                        && let Ok(p) = source::percent(v, &r)
+                    {
+                        s.push_str(&format!(" · now {} → {p} %", format_value(v)));
+                    }
+                    s
+                }
+                Ok(_) => "Range: min must be below max".into(),
+                Err(e) => format!("Range: {e}"),
+            }),
+            "easing" => Some(easing_line(value)),
+            _ => None,
+        }
+    }
+
     /// Source line for the dial editor: live value, its needle position
     /// with the form's range, and the unit's example range.
     pub fn preview_line(&self) -> Option<String> {
@@ -620,6 +649,63 @@ impl App {
             Err(e) => self.message = format!("provisioning not requested: {e}"),
         }
     }
+}
+
+/// Bus time per dial update assumed by vudiald (`daemon::BUS_TIME_PER_DIAL`:
+/// needle + backlight, ~16 ms each, judgement from the 2026-11-06 test).
+const BUS_MS_PER_UPDATE: f64 = 32.0;
+
+fn interval_line(value: &str, min_ms: u64) -> String {
+    let Ok(ms) = value.parse::<u64>() else { return "Interval: a whole number of ms".into() };
+    if ms < min_ms {
+        return format!("Interval: below the daemon's min interval ({min_ms} ms): not saved");
+    }
+    format!(
+        "Interval: updates every {} s ({} per minute); this dial uses ≈{:.0} % of bus time (32 ms per update, daemon estimate)",
+        format_value(ms as f64 / 1000.0),
+        format_value(60_000.0 / ms as f64),
+        BUS_MS_PER_UPDATE / ms as f64 * 100.0
+    )
+}
+
+/// Time for a full 0→100 % change: ceil(100 / step) periods.
+fn full_sweep_s(step: u32, period_ms: u32) -> f64 {
+    (100.0 / step as f64).ceil() * period_ms as f64 / 1000.0
+}
+
+fn easing_line(value: &str) -> String {
+    if value.is_empty() {
+        return "Easing: not sent; the dial keeps its setting (read on these dials: 2,50,5,100 = \
+                needle 0→100 % in 2.5 s, backlight 0→full in 2 s)"
+            .into();
+    }
+    let v: Vec<u32> = match value.split(',').map(|p| p.trim().parse()).collect() {
+        Ok(v) => v,
+        Err(_) => return "Easing: four whole numbers: needle_step,needle_period,backlight_step,backlight_period".into(),
+    };
+    let [ns, np, bs, bp] = v[..] else {
+        return "Easing: four whole numbers: needle_step,needle_period,backlight_step,backlight_period".into();
+    };
+    let part = |what: &str, step: u32, period: u32, full: &str| {
+        if step == 0 {
+            format!("{what} step 0 (behaviour unknown)")
+        } else {
+            format!(
+                "{what} ≤{step} % per {period} ms → {full} in {} s",
+                format_value(full_sweep_s(step, period))
+            )
+        }
+    };
+    let name = form::EASING_PRESETS.iter().find(|(_, p)| p.replace(' ', "") == value.replace(' ', ""));
+    let mut s = format!(
+        "Easing: {}; {}",
+        part("needle", ns, np, "0→100 %"),
+        part("backlight", bs, bp, "0→full")
+    );
+    if let Some((n, _)) = name {
+        s.push_str(&format!(" ({n} preset)"));
+    }
+    s
 }
 
 /// Exchange the configs of dials `a` and `b`; a missing config moves the
@@ -1124,5 +1210,58 @@ mod swap_tests {
         press(&mut app, KeyCode::Char('n'));
         assert_eq!(on_disk(&app).dials["AA"].name, "CPU");
         assert!(app.swap_mark.is_none());
+    }
+}
+
+#[cfg(test)]
+mod field_line_tests {
+    use super::tests_support::*;
+    use super::{easing_line, interval_line};
+
+    #[test]
+    fn interval_explained() {
+        assert_eq!(
+            interval_line("500", 250),
+            "Interval: updates every 0.5 s (120 per minute); this dial uses ≈6 % of bus time (32 ms per update, daemon estimate)"
+        );
+        assert!(interval_line("100", 250).contains("below the daemon's min interval (250 ms)"));
+        assert!(interval_line("fast", 250).contains("whole number"));
+    }
+
+    #[test]
+    fn easing_explained() {
+        assert_eq!(
+            easing_line("2,50,5,100"),
+            "Easing: needle ≤2 % per 50 ms → 0→100 % in 2.5 s; backlight ≤5 % per 100 ms → 0→full in 2 s (default preset)"
+        );
+        assert_eq!(
+            easing_line("3, 50, 10, 20"),
+            "Easing: needle ≤3 % per 50 ms → 0→100 % in 1.7 s; backlight ≤10 % per 20 ms → 0→full in 0.2 s"
+        );
+        assert!(easing_line("").starts_with("Easing: not sent"));
+        assert!(easing_line("1,2,3").contains("four whole numbers"));
+        assert!(easing_line("0,50,5,100").contains("needle step 0 (behaviour unknown)"));
+    }
+
+    #[test]
+    fn line_follows_cursor() {
+        let (mut app, _d) = setup("field-line");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.field_line().is_none(), "name has no line");
+        press(&mut app, KeyCode::Down);
+        assert!(app.field_line().unwrap().starts_with("Interval: updates every 1 s"));
+        let Mode::EditDial { form, .. } = &mut app.mode else { panic!() };
+        form.cursor = form.fields.iter().position(|f| f.key == "min").unwrap();
+        app.preview.value = Some(25.0);
+        assert_eq!(
+            app.field_line().unwrap(),
+            "Range: 0 → needle 0 %, 100 → 100 %; values outside are clamped · now 25 → 25 %"
+        );
+        let Mode::EditDial { form, .. } = &mut app.mode else { panic!() };
+        form.cursor = form.fields.iter().position(|f| f.key == "easing").unwrap();
+        press(&mut app, KeyCode::Right);
+        assert!(app.field_line().unwrap().ends_with("(default preset)"));
+        press(&mut app, KeyCode::Right);
+        assert!(app.field_line().unwrap().ends_with("(smooth preset)"));
     }
 }

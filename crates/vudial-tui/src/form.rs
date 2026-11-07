@@ -342,6 +342,11 @@ impl SourceFields {
     }
 }
 
+/// Easing presets: the values read from the dials on 2026-11-03 (default),
+/// and two chosen by judgement.
+pub const EASING_PRESETS: &[(&str, &str)] =
+    &[("default", "2,50,5,100"), ("smooth", "1,50,2,50"), ("snappy", "10,20,20,20")];
+
 /// Named colours offered with Left/Right on colour fields. Values chosen by
 /// judgement.
 pub const COLOR_PRESETS: &[(&str, [u8; 3])] = &[
@@ -477,8 +482,14 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
     });
 
     let mut form = Form::new(vec![
-        Field::text("name", "Name", cfg.name.clone(), "Display name, free text."),
-        Field::text("interval_ms", "Interval (ms)", cfg.interval_ms.to_string(), "Update interval; at least daemon min_interval_ms."),
+        Field::text("name", "Name", cfg.name.clone(), "Name shown in the dial list and status. Free text; not sent to the dial."),
+        Field::text(
+            "interval_ms",
+            "Interval (ms)",
+            cfg.interval_ms.to_string(),
+            "How often the source is sampled and needle and backlight are updated, in ms (500 = twice a second). \
+             At least the daemon's min interval. Shorter = more responsive, more bus time.",
+        ),
         Field::choice("source", "Source", src.kind, &SOURCES.iter().map(|(k, _)| *k).collect::<Vec<_>>(), "Left/Right: data source."),
         Field::choice("resource", "Resource", src.resource, &["cpu", "memory", "io"], "Resource whose stall time is shown.")
             .when("source", &["pressure"]),
@@ -506,8 +517,20 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
         Field::choice("metric", "GPU metric", src.metric, &["load", "memory", "temp", "power", "fan"],
             "load %, memory used %, temp °C, power W, fan (RPM on AMD, % of max on NVIDIA).").when("source", &["gpu"]),
         Field::text("path", "File path", src.path.clone(), "Absolute path of a file or FIFO holding a number.").when("source", &["file"]),
-        Field::text("min", "Range min", cfg.range.min.to_string(), "Source value shown at 0 %, in the source's unit (see Source line)."),
-        Field::text("max", "Range max", cfg.range.max.to_string(), "Source value shown at 100 %, in the source's unit (see Source line)."),
+        Field::text(
+            "min",
+            "Range min",
+            cfg.range.min.to_string(),
+            "Source value at needle 0 %, in the source's unit (see Source line). Lower values are clamped to 0 %. \
+             A generated face prints this scale: a change redraws it.",
+        ),
+        Field::text(
+            "max",
+            "Range max",
+            cfg.range.max.to_string(),
+            "Source value at needle 100 %, in the source's unit. Higher values are clamped to 100 %. \
+             A generated face prints this scale: a change redraws it.",
+        ),
         Field::text(
             "backlight",
             "Backlight",
@@ -525,13 +548,39 @@ pub fn dial_form(cfg: &DialConfig, s: &Suggestions) -> Form {
             help: "Enter: edit colour zones. A zone recolours the backlight above and/or below a value, \
                    with an optional fade; later zones win.",
         },
-        Field::choice("face", "Face", face, &["none", "generated", "image"], "Left/Right: e-ink face."),
-        Field::text("label", "Face label", label, "Text at the top of the generated face.").when("face", &["generated"]),
-        Field::text("unit", "Face unit", unit, "Unit at the bottom of the generated face; Left/Right: common units.")
+        Field::choice(
+            "face",
+            "Face",
+            face,
+            &["none", "generated", "image"],
+            "E-ink face. none = nothing sent, the panel keeps what it shows; generated = label, unit and the range's \
+             scale; image = your own picture. Redrawn (~1-2 s) only when its content changes.",
+        ),
+        Field::text("label", "Face label", label, "Text at the top of the generated face, e.g. CPU LOAD.").when("face", &["generated"]),
+        Field::text(
+            "unit",
+            "Face unit",
+            unit,
+            "Unit printed on the generated face, e.g. % or °C; text only, values are not converted. Left/Right: common units.",
+        )
             .suggest(["%", "°C", "B/s", "RPM", "W", "V", "A"].map(String::from).to_vec())
             .when("face", &["generated"]),
-        Field::text("image", "Face image", image, "Absolute path of a PNG or JPEG.").when("face", &["image"]),
-        Field::text("easing", "Easing", easing, "dial_step,dial_period,backlight_step,backlight_period; empty = dial default."),
+        Field::text(
+            "image",
+            "Face image",
+            image,
+            "Absolute path of a PNG or JPEG; scaled and cropped to 200x144, shown in black and white.",
+        )
+        .when("face", &["image"]),
+        Field::text(
+            "easing",
+            "Easing",
+            easing,
+            "Smoothing done by the dial: needle_step,needle_period,backlight_step,backlight_period. Step = largest \
+             change in % per period, period in ms. Empty = not sent, the dial keeps its setting. \
+             Left/Right: presets default, smooth, snappy (smooth/snappy by judgement).",
+        )
+        .suggest(EASING_PRESETS.iter().map(|(_, v)| v.to_string()).collect()),
     ]);
     form.set_zones(cfg.zones.clone());
     form
@@ -673,9 +722,16 @@ pub fn to_dial(form: &Form) -> Result<DialConfig, String> {
 
 pub fn daemon_form(d: &DaemonConfig) -> Form {
     Form::new(vec![
-        Field::text("port", "Port", d.port.clone(), "\"auto\" or an absolute device path; a change reconnects.")
+        Field::text(
+            "port",
+            "Port",
+            d.port.clone(),
+            "Hub serial port: auto = first FTDI 0403:6015 device, or an absolute path such as \
+             /dev/serial/by-id/usb-FTDI_.... A change makes vudiald reconnect.",
+        )
             .suggest(vec![vudial_core::config::PORT_AUTO.to_string()]),
-        Field::text("min_interval_ms", "Min interval (ms)", d.min_interval_ms.to_string(), "Lower bound for every dial's interval."),
+        Field::text("min_interval_ms", "Min interval (ms)", d.min_interval_ms.to_string(), "Lower limit for every dial's interval, in ms. Default 250, measured with 6 dials (2026-11-06). \
+             Dials with a shorter interval are rejected."),
     ])
 }
 
