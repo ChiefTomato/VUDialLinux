@@ -278,11 +278,10 @@ Step 19, `code-review` skill at level high. Requested scope: `crates/`. Scope ac
 | R6 | `vudial-tui/src/app.rs:656` | `BUS_MS_PER_UPDATE = 32.0` hand-copies `daemon::BUS_TIME_PER_DIAL`. | **Fixed 2026-11-07 (step 25).** Move `BUS_TIME_PER_DIAL` and `bus_load` to `vudial-core`; use them in vudiald and the TUI. |
 | R7 | `vudial-tui/src/ui.rs:171` | The zone-list swatch always emits 24-bit colour; the colour strip is gated on `truecolor()`. | **Fixed 2026-11-07 (step 26).** Show the swatch only when `truecolor()`; otherwise leave the column empty. |
 | R8 | `vudial-tui/src/form.rs:261` | Enum ↔ string mappings (PressureResource, PressureScope, DiskIoMetric, GpuMetric, GpuVendor, NetDirection) are hand-written in 4+ places; `_ =>` fallbacks in `to_source` silently pick a default. | **Fixed 2026-11-07 (step 27)** as `name()` / `NAMES` / `ALL` / `FromStr` (macro `option_names!` in config.rs, test against serde). Also fixed: `describe` lowercased the interface name. Planned: one `as_str()` / `FromStr` per enum in vudial-core (names matching serde); use them in the TUI and `describe`; unknown strings become errors. |
-| R9 | `vudial-tui/src/form.rs:197` | `Suggestions::from_system` walks `/sys/class/hwmon` once per channel (5×). | One pass collecting all channels per chip (`hwmon::all_sensors`), split by channel. |
+| R9 | `vudial-tui/src/form.rs:197` | `Suggestions::from_system` walks `/sys/class/hwmon` once per channel (5×). | **Fixed 2026-11-07 (step 28).** One pass collecting all channels per chip (`hwmon::all_sensors`), split by channel. Sensor lists on this machine unchanged (16 temp, 1 power, 2 voltage). |
 
 ## Project execution steps
 
 All project execution steps are logged here. Once done, they are removed from the list.
 
-28. Fix review finding R9 (single hwmon pass).
 29. Review the code not covered by the step 19 review (unchanged since `origin/main`), effort high.

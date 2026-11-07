@@ -194,7 +194,9 @@ impl Suggestions {
             .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
             .unwrap_or_default();
         ifaces.sort();
-        let ids = |c| vudial_core::source::hwmon::sensors(sys, c).into_iter().map(|(id, _)| id).collect();
+        // One pass over /sys/class/hwmon for all channels.
+        let all = vudial_core::source::hwmon::all_sensors(sys);
+        let ids = |c: Channel| all.iter().filter(|(ch, _, _)| *ch == c).map(|(_, id, _)| id.clone()).collect();
         Suggestions {
             ifaces,
             sensors: ids(Channel::Temp),

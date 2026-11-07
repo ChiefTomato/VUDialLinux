@@ -46,6 +46,8 @@ pub enum Channel {
 }
 
 impl Channel {
+    pub const ALL: [Channel; 5] = [Channel::Temp, Channel::Fan, Channel::Power, Channel::Voltage, Channel::Current];
+
     /// sysfs attribute prefix.
     fn prefix(self) -> &'static str {
         match self {
@@ -95,9 +97,9 @@ pub(super) fn channel_file(dev: &Path, channel: Channel, n: u32) -> Option<PathB
         .find(|p| p.exists())
 }
 
-/// All sensors of `channel` as `(identifier, value file)`.
-pub fn sensors(sys: &Path, channel: Channel) -> Vec<(String, PathBuf)> {
-    let prefix = channel.prefix();
+/// Sensors of every channel in one pass over the hwmon devices, as
+/// `(channel, identifier, value file)`, in hwmon number order per chip.
+pub fn all_sensors(sys: &Path) -> Vec<(Channel, String, PathBuf)> {
     let mut seen: HashMap<String, u32> = HashMap::new();
     let mut out = Vec::new();
     for (_, dev) in numbered(&sys.join("class/hwmon"), "hwmon", "") {
@@ -107,24 +109,36 @@ pub fn sensors(sys: &Path, channel: Channel) -> Vec<(String, PathBuf)> {
         let count = seen.entry(name.clone()).or_default();
         *count += 1;
         let chip = if *count == 1 { name } else { format!("{name}#{count}") };
-        let mut ns: Vec<u32> = channel
-            .suffixes()
-            .iter()
-            .flat_map(|s| numbered(&dev, prefix, s))
-            .map(|(n, _)| n)
-            .collect();
-        ns.sort_unstable();
-        ns.dedup();
-        for n in ns {
-            let Some(file) = channel_file(&dev, channel, n) else { continue };
-            let label = read_trimmed(&dev.join(format!("{prefix}{n}_label")))
-                .ok()
-                .filter(|l| !l.is_empty())
-                .unwrap_or_else(|| format!("{prefix}{n}"));
-            out.push((format!("{chip} {label}"), file));
+        for channel in Channel::ALL {
+            let prefix = channel.prefix();
+            let mut ns: Vec<u32> = channel
+                .suffixes()
+                .iter()
+                .flat_map(|s| numbered(&dev, prefix, s))
+                .map(|(n, _)| n)
+                .collect();
+            ns.sort_unstable();
+            ns.dedup();
+            for n in ns {
+                let Some(file) = channel_file(&dev, channel, n) else { continue };
+                let label = read_trimmed(&dev.join(format!("{prefix}{n}_label")))
+                    .ok()
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| format!("{prefix}{n}"));
+                out.push((channel, format!("{chip} {label}"), file));
+            }
         }
     }
     out
+}
+
+/// All sensors of `channel` as `(identifier, value file)`.
+pub fn sensors(sys: &Path, channel: Channel) -> Vec<(String, PathBuf)> {
+    all_sensors(sys)
+        .into_iter()
+        .filter(|(c, _, _)| *c == channel)
+        .map(|(_, id, file)| (id, file))
+        .collect()
 }
 
 /// All temperature inputs as `(identifier, tempN_input path)`.
@@ -246,6 +260,20 @@ mod tests {
         assert_eq!(s(Channel::Power, "nct6798 power1"), 45.5);
         assert_eq!(s(Channel::Power, "nct6798 power2"), 1.0, "_input preferred over _average");
         assert!(Hwmon::new(&root, Channel::Fan, "nct6798 in0").is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn all_sensors_match_per_channel_lists() {
+        let root = fake_sys("hwmon-all");
+        fs::write(root.join("class/hwmon/hwmon2/fan1_input"), "900\n").unwrap();
+        let all = all_sensors(&root);
+        for channel in Channel::ALL {
+            let from_all: Vec<_> =
+                all.iter().filter(|(c, _, _)| *c == channel).map(|(_, id, f)| (id.clone(), f.clone())).collect();
+            assert_eq!(from_all, sensors(&root, channel), "{channel:?}");
+        }
+        assert_eq!(sensors(&root, Channel::Fan)[0].0, "k10temp fan1");
         fs::remove_dir_all(&root).unwrap();
     }
 
