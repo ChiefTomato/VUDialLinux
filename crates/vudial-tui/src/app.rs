@@ -1104,7 +1104,7 @@ mod zone_tests {
         press(&mut app, KeyCode::Enter);
         let z = zones(&app);
         assert_eq!((z.len(), z[0].above, z[0].fade), (1, Some(50.0), 10.0), "{}", app.message);
-        assert_eq!(z[0].color, Color { r: 255, g: 128, b: 0, w: 0 });
+        assert_eq!(z[0].color, Color { r: 255, g: 32, b: 0, w: 0 });
 
         press(&mut app, KeyCode::Char('a')); // zone 2 (default: above 80, red)
         press(&mut app, KeyCode::Esc); // cancelled: new zone removed

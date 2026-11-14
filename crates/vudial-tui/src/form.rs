@@ -315,11 +315,12 @@ pub const EASING_PRESETS: &[(&str, &str)] =
     &[("default", "2,50,5,100"), ("smooth", "1,50,2,50"), ("snappy", "10,20,20,20")];
 
 /// Named colours offered with Left/Right on colour fields. Values chosen by
-/// judgement.
+/// judgement, except orange: 255,32,0 (hardware sweep 2026-11-14; 255,128,0
+/// looked like yellow).
 pub const COLOR_PRESETS: &[(&str, [u8; 3])] = &[
     ("white", [255, 255, 255]),
     ("red", [255, 0, 0]),
-    ("orange", [255, 128, 0]),
+    ("orange", [255, 32, 0]),
     ("yellow", [255, 255, 0]),
     ("green", [0, 255, 0]),
     ("cyan", [0, 255, 255]),
@@ -893,7 +894,7 @@ mod tests {
 
     #[test]
     fn zone_form_round_trip_and_errors() {
-        let z = Zone { above: Some(40.0), below: Some(60.0), color: Color { r: 255, g: 128, b: 0, w: 0 }, fade: 5.0 };
+        let z = Zone { above: Some(40.0), below: Some(60.0), color: Color { r: 255, g: 32, b: 0, w: 0 }, fade: 5.0 };
         let mut f = zone_form(&z);
         assert_eq!(f.get("color"), "orange");
         assert_eq!(to_zone(&f).unwrap(), z);
@@ -939,7 +940,7 @@ mod tests {
         f.set("backlight", "1,2,256");
         assert!(to_dial(&f).unwrap_err().starts_with("Backlight"), "0-255 only");
         f.set("backlight", "Orange");
-        assert_eq!(to_dial(&f).unwrap().backlight, Color { r: 255, g: 128, b: 0, w: 0 });
+        assert_eq!(to_dial(&f).unwrap().backlight, Color { r: 255, g: 32, b: 0, w: 0 });
         f.set("backlight", "purple");
         assert!(to_dial(&f).unwrap_err().starts_with("Backlight"));
         f.set("backlight", "0,0,0");
